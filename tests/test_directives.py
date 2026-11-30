@@ -368,6 +368,128 @@ class CtxHostProtocolTests(unittest.TestCase):
             self.assertTrue(callable(ctx.read_state))
 
 
+class PeekTests(unittest.TestCase):
+    """peek_pending / pending_controls: the mid-phase frame hook's
+    non-consuming view of the channel (docs S44). service() must
+    remain the only consumer."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.w = default_world()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "directives.jsonl"
+        self.host = FakeHost(self.w)
+        self.channel = dv.DirectiveChannel(
+            self.path, Path(self.tmp.name) / "off", host=self.host,
+            audit_path=Path(self.tmp.name) / "audit.jsonl",
+            poll_interval=0.02)
+
+    def test_peek_does_not_consume(self):
+        dv.append_directive(self.path, {"action": "pause"})
+        dv.append_directive(self.path, {"action": "resume"})
+        want = [{"action": "pause"}, {"action": "resume"}]
+        self.assertEqual(self.channel.peek_pending(), want)
+        self.assertEqual(self.channel.peek_pending(), want)
+        self.assertEqual(self.channel.source.offset, 0)
+        # service() still sees (and handles) both, in order.
+        self.assertEqual(self.channel.service(), "ok")
+        self.assertEqual(self.channel.peek_pending(), [])
+
+    def test_peek_waits_for_complete_lines(self):
+        self.path.write_text('{"action": "pa')
+        self.assertEqual(self.channel.peek_pending(), [])
+        with self.path.open("a") as fh:
+            fh.write('use"}\n')
+        self.assertEqual(self.channel.peek_pending(),
+                         [{"action": "pause"}])
+
+    def test_pending_controls_fold_in_file_order(self):
+        self.assertEqual(self.channel.pending_controls(),
+                         (False, False))
+        dv.append_directive(self.path, {"action": "pause"})
+        self.assertEqual(self.channel.pending_controls(),
+                         (False, True))
+        dv.append_directive(self.path,
+                            {"goal": {"target_map_name": "PalletTown"}})
+        self.assertEqual(self.channel.pending_controls(),
+                         (False, True))
+        dv.append_directive(self.path, {"action": "resume"})
+        self.assertEqual(self.channel.pending_controls(),
+                         (False, False))
+        dv.append_directive(self.path, {"action": "stop"})
+        self.assertEqual(self.channel.pending_controls(),
+                         (True, False))
+        # ...and none of that consumed anything.
+        self.assertEqual(self.channel.source.offset, 0)
+
+
+class FrameHookTests(unittest.TestCase):
+    """Ctx._directive_frame_hook: stop/pause enforcement between
+    service points (docs S44), driven by a stub channel."""
+
+    class StubChannel:
+        def __init__(self, controls=((False, False),),
+                     stop_check=None):
+            self.executing = False
+            self.stop_requested = False
+            self.stop_check = stop_check
+            self._controls = list(controls)
+
+        def pending_controls(self):
+            if len(self._controls) > 1:
+                return self._controls.pop(0)
+            return self._controls[0]
+
+    def _ctx(self, channel):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ctx = fg.Ctx("unused.gbc", tmp.name)
+        ctx.channel = channel
+        ctx._hook_last = 0.0
+        return ctx
+
+    def test_no_channel_is_a_noop(self):
+        ctx = self._ctx(None)
+        self.assertIsNone(ctx._directive_frame_hook())
+
+    def test_pending_stop_raises(self):
+        ctx = self._ctx(self.StubChannel(controls=[(True, False)]))
+        with self.assertRaises(fg.DirectiveStop):
+            ctx._directive_frame_hook()
+
+    def test_web_stop_flag_raises(self):
+        ctx = self._ctx(self.StubChannel(stop_check=lambda: True))
+        with self.assertRaises(fg.DirectiveStop):
+            ctx._directive_frame_hook()
+
+    def test_stands_down_while_channel_executes(self):
+        ch = self.StubChannel(controls=[(True, False)])
+        ch.executing = True
+        ctx = self._ctx(ch)
+        self.assertIsNone(ctx._directive_frame_hook())
+
+    def test_pause_blocks_until_resume(self):
+        ch = self.StubChannel(
+            controls=[(False, True), (False, True), (False, False)])
+        ctx = self._ctx(ch)
+        t0 = time.time()
+        self.assertIsNone(ctx._directive_frame_hook())
+        self.assertGreaterEqual(time.time() - t0, 0.35)
+        notes = "\n".join(ctx.recent)
+        self.assertIn("holding mid-phase", notes)
+        self.assertIn("continuing mid-phase", notes)
+
+    def test_stop_while_paused_raises(self):
+        ch = self.StubChannel(
+            controls=[(False, True), (True, True)])
+        ctx = self._ctx(ch)
+        with self.assertRaises(fg.DirectiveStop):
+            ctx._directive_frame_hook()
+
+
 class WebDoorTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -387,6 +509,16 @@ class WebDoorTests(unittest.TestCase):
         self.assertFalse(self.provider.directive("pause")["ok"])
         self.assertFalse(self.provider.directive({})["ok"])
         self.assertFalse(Path(self.path).exists())
+
+    def test_provider_directive_accepts_quest(self):
+        # Regression (probe183): the web door refused quest
+        # directives outright - only 'goal'/'action' keys passed.
+        self.assertEqual(
+            self.provider.directive({"quest": "heal", "args": {}}),
+            {"ok": True})
+        lines = self.path.read_text().splitlines()
+        self.assertEqual(json.loads(lines[0]),
+                         {"quest": "heal", "args": {}})
 
     def test_http_endpoint_appends_to_same_file(self):
         server = make_server("127.0.0.1", 0, self.provider)

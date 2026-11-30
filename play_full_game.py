@@ -111,6 +111,8 @@ class Ctx:
         # Live redirect channel (directives.py); None until enabled.
         self.channel = None
         self.directives_path: Optional[Path] = None
+        # Wall time of the frame hook's last channel peek.
+        self._hook_last = 0.0
 
     # -- lifecycle ---------------------------------------------------
     def _build_executor(self) -> None:
@@ -130,6 +132,8 @@ class Ctx:
         self.memory = EpisodicMemory()
         self.ex = Executor(self.emu, self.world, planner, self.memory,
                            battle_policy=SmartFightPolicy())
+        if self.emu is not None:
+            self.emu.frame_hook = self._directive_frame_hook
 
     def boot_fresh(self) -> None:
         self.emu = PyBoyEmulator(self.rom)
@@ -222,6 +226,52 @@ class Ctx:
         if self.channel is None or self.emu is None:
             return "ok"
         return self.channel.service()
+
+    def _directive_frame_hook(self) -> None:
+        """Mid-phase enforcement of the channel's stop/pause,
+        installed as the emulator's frame hook (invoked every 16
+        frames, self-throttled to ~4 peeks/s). Atomic leg phases
+        have no service point, so without this a stop waits for
+        the phase to end - probe182 measured a web Stop
+        acknowledged while the run played on for minutes. A
+        pending stop raises DirectiveStop, which the Runner
+        already treats as a clean halt with a saved state; a
+        pending pause blocks here - emulation frozen, the viewer
+        still serving - until a resume or stop is appended. The
+        peeks never consume: service() handles and audits every
+        directive in order at the next service point. While the
+        channel itself is executing a goal/quest directive the
+        hook stands down; that directive finishes first."""
+        ch = self.channel
+        if ch is None or getattr(ch, "executing", False):
+            return
+        now = time.time()
+        if now - self._hook_last < 0.25:
+            return
+        self._hook_last = now
+        if ch.stop_requested or (ch.stop_check is not None
+                                 and ch.stop_check()):
+            raise DirectiveStop("stop requested via the web/"
+                                "directive channel (mid-phase)")
+        stop, paused = ch.pending_controls()
+        if stop:
+            raise DirectiveStop("stop directive (mid-phase)")
+        if not paused:
+            return
+        self.note("DIRECTIVE pause - holding mid-phase until "
+                  "resume/stop")
+        while True:
+            time.sleep(0.2)
+            if ch.stop_requested or (ch.stop_check is not None
+                                     and ch.stop_check()):
+                raise DirectiveStop("stop while paused (mid-phase)")
+            stop, paused = ch.pending_controls()
+            if stop:
+                raise DirectiveStop("stop directive while paused "
+                                    "(mid-phase)")
+            if not paused:
+                break
+        self.note("DIRECTIVE resume - continuing mid-phase")
 
 
 # ------------------------------------------------------- verify tools
@@ -1296,9 +1346,11 @@ class WebProvider:
         if not isinstance(obj, dict):
             return {"ok": False,
                     "error": "directive must be a JSON object"}
-        if "goal" not in obj and "action" not in obj:
+        if "goal" not in obj and "quest" not in obj \
+                and "action" not in obj:
             return {"ok": False,
-                    "error": "directive needs a 'goal' or 'action' key"}
+                    "error": "directive needs a 'goal', 'quest' or "
+                             "'action' key"}
         from directives import append_directive
         append_directive(self.directive_path, obj)
         return {"ok": True}

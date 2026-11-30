@@ -39,6 +39,13 @@ class PyBoyEmulator:
         self.press_count = 0
         self._last_map: Optional[int] = None
         self._world = None  # lazily loaded; only for warp-settle bounds
+        # Optional callable invoked every 16 frames from tick().
+        # play_full_game installs its directive frame hook here so
+        # stop/pause can land mid-phase; every other driver leaves
+        # it None and ticks exactly as before. The hook owns its
+        # own throttling and may raise to abort the current drive.
+        self.frame_hook = None
+        self._hook_frames = 0
 
     # -- plumbing -------------------------------------------------------------
     def _read(self, address: int, length: int) -> bytes:
@@ -48,6 +55,11 @@ class PyBoyEmulator:
     def tick(self, frames: int = 1) -> None:
         for _ in range(frames):
             self.pb.tick()
+            if self.frame_hook is not None:
+                self._hook_frames += 1
+                if self._hook_frames >= 16:
+                    self._hook_frames = 0
+                    self.frame_hook()
 
     def read_state(self) -> GameState:
         st = read_state(self._read)

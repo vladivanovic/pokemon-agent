@@ -5263,3 +5263,182 @@ Elite Four attempt of its launch set), or pace - the
 number is dominated by two grinds (Silph ~75 min,
 League ~24 min) that exist because the gates were
 calibrated on a different lineage's team.
+
+## 44. The live intervention test (probe183, 2026-12-01): the gate bites, the channel steers, the one-shot executor cannot divert
+
+Vlad's question (2026-12-01): "we need to test LLM
+intervention in goal destination - or have you been doing
+that yourself utilising the api to take it off the beaten
+path? Also does the WebUI work?" The honest pre-test
+record: the supervisor LLM ran live once (2026-11-05, 26
+calls) and the runner defaults it off; the soak (§42) and
+the finish (§43) were steered by Max at the process level
+(briefs, code tightenings, resume choices), never through
+the directive API; the channel itself had only CLI smokes
+(§40) plus probe182's manual probe of the web surface
+(page/frame/state served, Start worked, pause/resume
+landed, a malformed goal rejected on schema). This test
+(probe183, throwaway lineages only; canonical probe178
+never touched) drives a live run through the same HTTP
+surface an LLM would use - POST /control, POST
+/directive, GET /state.json - and tries to divert it
+mid-storyline with well-formed directives. Everything
+below is from runA/runB progress logs and
+directives-audit.jsonl, exactly-once.
+
+### Baseline
+
+runA: fresh boot, --web 8907, directives defaulting to
+runA/directives.jsonl. intro 3.8 s, starter 3.6 s,
+boulder 89.7 s (the soak's numbers, reproduced). All
+injections below landed mid-cascade, with the agent
+genuinely mid-phase (Route 3 / Mt. Moon), never at a
+menu.
+
+### The gate bites semantically (both refusals in ~1 s)
+
+(a) `{"goal": {"target_map_name": "CinnabarIsland"}}`
+from Viridian Forest -> audit `rejected`: **"no route
+to CinnabarIsland without: fly, surf"** - validate_goal's
+route/capability check against the live state, not a
+schema failure. (b) `{"quest": "catch_static", "args":
+{"species": "zapdos"}}` -> audit `rejected`: **"ZAPDOS
+stands on PowerPlant; the player is on ViridianForest
+(catch_static does not travel between maps)"** - the
+quest's own RAM-checked precondition. Neither wrote any
+state; the run was undisturbed. Found on the way in:
+**the web door refused quest directives outright** -
+WebProvider.directive only accepted 'goal'/'action'
+keys, so (b) had to be appended to the channel file
+directly. Fixed in this probe (the provider now accepts
+'quest' too; test-pinned).
+
+### The diversion: 0 for 4, all in the executor
+
+Four well-formed travel goals, each ACCEPTED by the
+validator and serviced within ~1-8 s at an opening-loop
+round boundary, each then FAILED inside the one-shot
+execution:
+
+| # | From -> Goal | Outcome |
+|---|---|---|
+| 1 | Route 3 (11,6) -> PewterCity | failed 8 s: `executor: stuck: battle interrupted walk` |
+| 2 | Route 3 -> PewterCity | failed 3 s: `executor: stuck: dialog interrupted walk` |
+| 3 | MtMoonB2F -> Route3 | failed 3 s: `executor: stuck: battle interrupted walk` |
+| 4 | ViridianForestNorthGate -> PalletTown | failed instantly: `executor: blocked: event/macro required, not movement` |
+
+Partial movement was real (attempts 1-2 dragged the
+agent from MtMoon1F (30,7) to (16,25), deep in the
+cave's west half) but no attempt arrived. The mechanism
+is not subtle: `Ctx.execute_goal` runs the goal through
+ONE `Executor.run(max_goals=1)`, and the executor's
+journey walk treats the first battle or dialog that
+interrupts a walk segment as terminal "stuck" for that
+call. The storyline survives the identical behaviour by
+re-proposing the goal every round - in this same
+cascade phase, ~116 storyline rounds ended
+"stuck"/"step_limit" and **zero** ended complete, yet
+the phase progresses by attrition (positions advance
+between rounds; the solo Wartortle evolved and climbed
+Lv15 -> Lv27 during the test window). A one-shot
+directive gets no re-proposals, so any journey long
+enough to meet one wild battle or one NPC dialog fails.
+The sim-seam test (`test_external_goal_walks_to_
+viridian`) passes because the simulated world has no
+battles to interrupt with. Resume after each failure
+was immediate and clean at round level - rounds,
+levels and map traversal continued, no crash, no
+corruption - but cascade had not crossed its phase
+boundary when the test was wound down (~19 min of phase
+time vs 256 s in the soak; the failed diversions
+repeatedly dragged the agent west and plausibly cost
+minutes), so resumption is proven at round level, not
+at phase-boundary level.
+
+### Stop/pause tightening (shipped)
+
+The probe182 wart - Stop acknowledged by the web
+control while the run played on - was structural: the
+web stop flag was checked only at phase boundaries
+(Runner.run) and while paused at a service point
+(channel.stop_check), and a directive stop likewise
+waited for the next service point, which inside an
+atomic leg phase can be ten-plus minutes away. The
+smallest general fix, shipped here:
+
+- `DirectiveChannel.peek_pending()` /
+  `pending_controls()` - a non-consuming read of
+  complete lines past the offset, folding pending
+  actions into a (stop, paused) pair. service() remains
+  the only consumer.
+- `PyBoyEmulator.frame_hook` - an optional callable
+  invoked every 16 frames from tick(); None for every
+  other driver (run_real, quests CLI), which tick
+  exactly as before.
+- `Ctx._directive_frame_hook` - installed on the
+  runner's emulator; peeks ~4x/s; a pending stop raises
+  DirectiveStop (the Runner's existing clean halt:
+  stopped.state saved, resumable), a pending pause
+  blocks inside the hook (emulation frozen, viewer
+  still serving) until a resume or stop is appended.
+  The hook stands down while the channel itself is
+  executing a goal/quest directive (`channel.executing`)
+  - that directive finishes, then service() handles the
+  stop/pause in file order.
+
+Measured on runB (post-fix code, started from the soak
+lineage's 05-vermilion checkpoint at the atomic
+rock-tunnel phase, --web 8908): pause POSTed 22:59:20 ->
+"DIRECTIVE pause - holding mid-phase" logged the same
+second, agent pinned at Route 11 (24,2) across 10 s of
+state samples; resume POSTed 22:59:34 -> "continuing
+mid-phase" the same second; stop POSTed 22:59:42.50 ->
+"RUN HALTED by directive stop ... state saved" stamped
+22:59:42. **Stop latency inside an atomic leg phase:
+~1 s or less, against minutes-to-phase-end before.**
+One honest wart of the peek design: hook-enforced
+actions are not consumed or audited by the halting
+process (runB ended with no audit file; the three
+action lines still pending at offset 0). Exactly-once
+is preserved - a resume in the same run dir consumes
+them in order, and the stop will re-halt it at the
+first service point - so rotate the channel file when
+resuming from stopped.state. Enforcement is immediate;
+the audit for hook-enforced actions is deferred.
+
+### Verdict: how steerable is the runner, really
+
+- **Control plane (pause/resume/stop): steerable
+  anywhere.** At service points by service(); inside
+  any phase, atomic legs included, by the frame hook,
+  at ~1 s latency.
+- **The gate: trustworthy.** validate_goal and the
+  quest preconditions refuse semantically (routes,
+  capabilities, locations, ownership), with reasons,
+  in ~1 s, writing nothing.
+- **Redirection by goal: not dependable.** 0/4 live.
+  The channel delivers and the validator judges, but
+  the one-shot executor cannot finish a real journey
+  through a world with battles in it. The fix
+  direction is clear - bounded re-proposal inside
+  execute_goal (re-run the validated goal while it
+  still validates and the situation has changed,
+  mirroring the opening loop's own discipline) - and
+  was deliberately NOT built here: it changes the
+  supervisor path's semantics, so it is Vlad's call,
+  not a tightening.
+- **Redirection by quest: untested live beyond the
+  refusal.** Quests execute through run_real leg
+  primitives (which fight through battles) rather than
+  the executor's journey walk, so quest-shaped steering
+  (heal, travel once Fly exists, catch_wild from a
+  habitat) is the more plausible surface - a follow-up
+  probe, not a claim.
+- **Where things land:** goals/quests at phase
+  boundaries everywhere, and between rounds in the
+  opening loop (phases 1-4) and the Vermilion loop;
+  atomic legs defer goal/quest directives to leg end.
+  Stop/pause land anywhere via the frame hook.
+
+**Tests**: suite 323/323 (313 + 10: PeekTests x3,
+FrameHookTests x6, WebDoorTests quest acceptance x1).

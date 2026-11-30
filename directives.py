@@ -33,9 +33,14 @@ outsiders exactly as to the built-in supervisor):
 * Granularity: directives are serviced at phase boundaries and
   between executor rounds inside the planner-driven stretches the
   runner drives (the opening loop, the Vermilion loop). The ported
-  leg functions are atomic - a directive that lands mid-leg is picked
-  up when the leg ends. A redirect is an inserted validated goal
-  between phases/rounds, not mid-leg surgery.
+  leg functions are atomic - a goal/quest directive that lands
+  mid-leg is picked up when the leg ends. A redirect is an inserted
+  validated goal between phases/rounds, not mid-leg surgery.
+  Stop and pause are the exception (probe183, docs S44): the
+  runner's emulator frame hook peeks at the channel (peek_pending,
+  non-consuming) a few times a second, so a stop raises a clean
+  halt and a pause freezes emulation even inside an atomic leg;
+  service() still consumes and audits both in order afterwards.
 * A quest directive names a side quest from the quest
   library (quests.py - the named, command-callable actions:
   heal, travel, fund_e4, grind, catch_wild, catch_static,
@@ -261,6 +266,12 @@ class DirectiveChannel:
         self.stop_requested = False
         self.paused = False
         self._deferred: deque = deque()
+        # True while a goal/quest directive is executing on the
+        # host. The mid-phase frame hook (play_full_game) stands
+        # down then: the in-flight directive finishes, and this
+        # channel handles any stop/pause that landed meanwhile at
+        # the service point immediately after, in file order.
+        self.executing = False
 
     # -- logging ------------------------------------------------------
     def _note(self, msg: str) -> None:
@@ -360,6 +371,7 @@ class DirectiveChannel:
             return
         self._note(f"ACCEPTED quest {name} {json.dumps(args)} "
                    "- executing before the storyline continues")
+        self.executing = True
         try:
             outcome, detail = fn(name, args)
         except Exception as exc:
@@ -367,6 +379,8 @@ class DirectiveChannel:
             # it (quests.run_quest already returns failures as
             # results; this is the belt to its braces).
             outcome, detail = "failed", f"quest raised {exc!r}"
+        finally:
+            self.executing = False
         if outcome not in ("executed", "failed", "rejected"):
             outcome = "executed" if outcome else "failed"
         self._note(f"OUTCOME quest {name}: {outcome} - {detail}")
@@ -401,12 +415,15 @@ class DirectiveChannel:
         record_id = self._log_supervisor(
             raw=obj, goal=goal, state=state, error=None,
             verdict=verdict, decision="external")
+        self.executing = True
         try:
             success, detail = host.execute_goal(goal)
         except Exception as exc:
             # A redirect must never take the storyline down with it:
             # an execution-side failure is an outcome, not a crash.
             success, detail = False, f"executor raised {exc!r}"
+        finally:
+            self.executing = False
         outcome = "executed" if success else "failed"
         self._note(f"OUTCOME {goal.key()}: {outcome} - {detail}")
         self._audit(obj, outcome, detail)
@@ -434,6 +451,59 @@ class DirectiveChannel:
             decision=decision,
             returned_goal=goal if decision == "external" else None,
             planner="external")
+
+    # -- non-consuming peek (mid-phase stop/pause enforcement) -------
+    def peek_pending(self) -> list:
+        """Parsed directive objects waiting past the consumed
+        offset, WITHOUT consuming them: service() remains the only
+        consumer and will handle (and audit) every line in order
+        at the next service point. The host's mid-phase frame hook
+        uses this to enforce stop/pause inside long atomic phases
+        that have no service point of their own."""
+        src = self.source
+        try:
+            size = src.path.stat().st_size
+        except FileNotFoundError:
+            return []
+        if size <= src.offset:
+            return []
+        with src.path.open("rb") as fh:
+            fh.seek(src.offset)
+            data = fh.read()
+        last_nl = data.rfind(b"\n")
+        if last_nl < 0:
+            return []
+        out = []
+        for raw in data[:last_nl + 1].decode(
+                "utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(obj, dict):
+                out.append(obj)
+        return out
+
+    def pending_controls(self):
+        """(stop, paused) implied by the channel's current state
+        plus any action directives still waiting unconsumed,
+        folded in file order. A pure read - nothing is consumed
+        or audited here; service() does that at the next service
+        point."""
+        stop = self.stop_requested
+        paused = self.paused
+        for obj in self.peek_pending():
+            action = obj.get("action")
+            if action == "stop":
+                stop = True
+            elif action == "pause":
+                paused = True
+            elif action == "resume":
+                paused = False
+        return stop, paused
 
     # -- the service loop ----------------------------------------------
     def service(self) -> str:
