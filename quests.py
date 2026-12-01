@@ -95,6 +95,7 @@ class Data:
             str(pk / "constants" / "move_constants.asm"))
         self.learnsets = self._parse_learnsets()
         self.wild = self._parse_wild()            # stem -> grass/water
+        self.grass_tiles = self._parse_grass_tiles()  # tileset -> tile
         self.marts = self._parse_marts()          # map name -> [items]
         self.prices = self._parse_prices()        # item const -> yen
 
@@ -181,6 +182,43 @@ class Data:
                     break
             out[const] = learn
         return out
+
+    # -- tileset grass tiles (tileset_headers.asm: the tile
+    #    id the engine loads into wGrassTile and rolls
+    #    encounters on; -1 = the tileset has none) -----------
+    def _parse_grass_tiles(self):
+        out = {}
+        txt = open(self.pk / "data" / "tilesets"
+                   / "tileset_headers.asm").read()
+        for m in re.finditer(r"^\s*tileset\s+([A-Za-z0-9_]+)"
+                             r"\s*,(.*)$", txt, re.M):
+            parts = [p.strip() for p in m.group(2).split(",")]
+            # after the name: 3 counter tiles, GRASS TILE,
+            # animations
+            if len(parts) < 4:
+                continue
+            g = parts[3]
+            if g == "-1":
+                out[m.group(1)] = None
+            elif g.startswith("$"):
+                out[m.group(1)] = int(g[1:], 16)
+            else:
+                out[m.group(1)] = int(g)
+        return out
+
+    def grass_tile(self, tileset):
+        """The encounter ('grass') tile id for a tileset name
+        as the world model spells it ('PLATEAU' -> 0x45,
+        'OVERWORLD' -> 0x52); None when the tileset rolls no
+        tile encounters - interiors, and cave tilesets, whose
+        encounters roll on every floor step instead."""
+        if not tileset:
+            return None
+        norm = re.sub(r"[^A-Z0-9]", "", str(tileset).upper())
+        for name, tile in self.grass_tiles.items():
+            if re.sub(r"[^A-Z0-9]", "", name.upper()) == norm:
+                return tile
+        return None
 
     # -- wild tables (grass + water per map file) -------------
     def _parse_wild(self):
@@ -618,14 +656,26 @@ def _fly_carrier(ctx):
 
 def ensure_outdoors(ctx) -> bool:
     """Exit buildings until the player is outside (Fly and
-    the journeys need it); the probe178 home-loop pattern."""
+    the journeys need it); the probe178 home-loop pattern.
+
+    probe185: when the generic exit leaves the player inside
+    the Pokemon Mansion, fall back to the storyline's bespoke
+    _exit_mansion - _exit_building assumes a south door mat
+    and wanders Mansion 1F to its stairs without ever leaving
+    (a heal serviced from inside the Mansion was refused on
+    exactly this). _exit_mansion is a no-op off 1F, so the
+    fallback can only help."""
     emu, ex, world = ctx.emu, ctx.ex, ctx.world
     for _ in range(4):
         st = ctx.state()
         if world.is_outside(st.map_id):
             return True
         if not rr._exit_building(emu, ex, st.map_id):
-            return False
+            break
+    if not world.is_outside(ctx.state().map_id) \
+            and world.map_name(ctx.state().map_id) \
+            .startswith("PokemonMansion"):
+        rr._exit_mansion(emu, ex)
     return world.is_outside(ctx.state().map_id)
 
 
@@ -1082,36 +1132,93 @@ def _go_map(ctx, map_id: int) -> bool:
 
 
 def _pair_candidates(ctx, map_id: int, limit: int = 3):
-    """Adjacent walkable pairs on a map, best first: pairs
-    whose tiles match the map's modal walkable tile (grass /
-    cave floor) outrank path tiles. Spread out so a sterile
-    pair (the S37 lesson) costs one rotation, not the hunt."""
+    """Adjacent walkable pacing pairs on `map_id`, best first.
+    Spread out so a sterile pair (the S37 lesson) costs one
+    rotation, not the hunt. Warp cells are never pair members
+    (a warp-adjacent pace can step the hunt out of its
+    habitat).
+
+    probe185: the pairs must be ENCOUNTER ground. The original
+    heuristic - pairs whose tiles match the map's modal
+    walkable tile - silently picks path pairs on any map where
+    path outnumbers grass (Route 23: the modal tile 35 is the
+    road; the PLATEAU tileset's grass tile is 0x45), and the
+    hunt paces sterile forever. Now, when the map's tileset
+    has a grass tile (Data.grass_tile - the engine's own
+    wGrassTile source) and the map has walkable pairs on it,
+    only grass pairs qualify; the modal heuristic remains the
+    fallback (cave tilesets roll encounters on every step;
+    interiors have no wild table anyway). Ordering is by
+    world-model BFS distance from the player's tile when the
+    player is on the map - the old scan order picked the far
+    end of tall maps first (Route 23's north pairs from a
+    south entry, unreachable behind the pond) - and pairs the
+    BFS cannot reach are dropped when a reachable one
+    exists."""
     from collections import Counter
     gm = ctx.world.maps[map_id]
     warps = {(w.x, w.y) for w in gm.warps}
-    modal = None
-    if gm.tiles:
-        counts = Counter()
+
+    def pairs_where(pred):
+        out = []
         for y in range(gm.h):
             for x in range(gm.w):
-                if gm.tile_walkable(x, y):
-                    counts[gm.tiles[y][x]] += 1
-        if counts:
-            modal = counts.most_common(1)[0][0]
-    scored = []
-    for y in range(gm.h):
-        for x in range(gm.w):
-            for dx, dy in ((1, 0), (0, 1)):
-                a, b = (x, y), (x + dx, y + dy)
-                if a in warps or b in warps:
-                    continue
-                if gm.tile_walkable(*a) and gm.tile_walkable(*b):
-                    score = 0
-                    if gm.tiles and modal is not None:
-                        score = int(gm.tiles[a[1]][a[0]] == modal) \
-                            + int(gm.tiles[b[1]][b[0]] == modal)
-                    scored.append((score, a, b))
-    scored.sort(key=lambda c: -c[0])
+                for dx, dy in ((1, 0), (0, 1)):
+                    a, b = (x, y), (x + dx, y + dy)
+                    if a in warps or b in warps:
+                        continue
+                    if gm.tile_walkable(*a) \
+                            and gm.tile_walkable(*b) and pred(a, b):
+                        out.append((a, b))
+        return out
+
+    grass = None
+    try:
+        grass = data().grass_tile(gm.tileset)
+    except Exception:
+        grass = None
+    scored = None
+    if grass is not None and gm.tiles:
+        gp = pairs_where(
+            lambda a, b: gm.tiles[a[1]][a[0]] == grass
+            and gm.tiles[b[1]][b[0]] == grass)
+        if gp:
+            scored = [(2, a, b) for a, b in gp]
+    if scored is None:
+        modal = None
+        if gm.tiles:
+            counts = Counter()
+            for y in range(gm.h):
+                for x in range(gm.w):
+                    if gm.tile_walkable(x, y):
+                        counts[gm.tiles[y][x]] += 1
+            if counts:
+                modal = counts.most_common(1)[0][0]
+        scored = []
+        for a, b in pairs_where(lambda a, b: True):
+            score = 0
+            if gm.tiles and modal is not None:
+                score = int(gm.tiles[a[1]][a[0]] == modal) \
+                    + int(gm.tiles[b[1]][b[0]] == modal)
+            scored.append((score, a, b))
+    st = ctx.state()
+    if st.map_id == map_id and scored:
+        targets = {a for _s, a, _b in scored}
+        paths = ctx.world.tile_paths_from(map_id, (st.x, st.y),
+                                          targets)
+
+        def order(item):
+            s, a, _b = item
+            if a in paths:
+                return (0, -s, len(paths[a]))
+            return (1, -s, 0)
+
+        scored.sort(key=order)
+        reach = [it for it in scored if it[1] in paths]
+        if reach:
+            scored = reach
+    else:
+        scored.sort(key=lambda c: -c[0])
     picked = []
     for _score, a, b in scored:
         if all(abs(a[0] - p[0][0]) + abs(a[1] - p[0][1]) > 6

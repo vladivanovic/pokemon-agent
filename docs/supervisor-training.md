@@ -5626,3 +5626,202 @@ or completed) — it is covered by unit tests instead.
   here.
 - The viewer `read_state` warp-settle race (§45.3) is documented,
   not fixed.
+
+## 46. Quest-shaped steering (probe185, 2026-12-01): quests steer too — with sharper edges than goals
+
+§45.5's open item: quest directives had only ever been REFUSED
+live (zapdos, twice). This probe injected quest directives into
+live runs mid-storyline — travel, heal, catch_wild, plus one
+deliberate refusal — and then chased the two failures offline
+until each had a named mechanism. Two defects were small enough
+to fix and pin in scope; the rest are named, not built. Three
+live runs, all on throwaway copies (canonical probe178 state
+untouched, hash re-verified after): runA resumed the soak
+lineage at viridian-gym (Fuchsia, 7 badges, dex 31); runB and
+runC are the post-fix re-proofs. File-watch discipline
+throughout (the §45 hazard): no /state.json polling; two single
+reads in runB are noted where they happened.
+
+### 46.1 runA: one execution, one refusal-by-design, two failures
+
+- **travel to Pewter City — EXECUTED.** Injected via POST 10 s
+  after Start, mid-viridian-gym. Serviced at the phase boundary
+  (viridian-gym OK, wall 21.7 s — the soak's own figure), audit
+  outcome 13.0 s after injection: *"flew to PEWTER CITY"*,
+  RAM-verified at PewterCity, money/dex unchanged. The quest
+  surface's own Fly travel, not the goal executor.
+- **heal — REJECTED, on genuine damage.** Injected during
+  r22-prep-grind; serviced at the grind's end (wait 285.2 s —
+  the atomic leg defers to leg end, per §44's service map).
+  This run's post-grind checkpoint sits inside
+  PokemonMansion1F with Arcanine at 138/168, so the staging was
+  real. Outcome: *rejected — "Fly to FUCHSIA CITY failed"*.
+  Mechanism in §46.2.
+- **catch_wild pidgey (the deliberate refusal) — REFUSED.**
+  Serviced at the post-rival boundary: *rejected [owned]
+  "PIDGEY is already owned…"*, 17.0 s after injection. Quest
+  refusals still bite post-§45.
+- **catch_wild ditto, area "Route 23" — FAILED in ~1 s.**
+  *"DITTO not caught on Route23 after 0 encounters (best slot
+  19.9% L33)"*. Every declared precondition genuinely held
+  (Ditto unowned; 11 balls; box 19/20; party and box evidence
+  in this run's checkpoints). Mechanism in §46.2 — it is three
+  stacked causes, none of them the preconditions.
+- **Resumption.** After all three boundary services the
+  storyline crossed victory-road (wall 66.7 s; soak class
+  66.0 s) and the stop directive halted league-grind cleanly.
+  Housekeeping note: after a halted run the viewer process
+  serves on by design (*"run finished; viewer still serving"*)
+  — a steering driver must terminate it itself (both re-proof
+  drivers do; rc=-15 there is the viewer's, post-halt).
+
+### 46.2 The two failures, root-caused offline
+
+Replays ran on runA's own boundary checkpoints (29 = pre-heal,
+30 = pre-catch), so every claim below is about the exact states
+the live quests faced.
+
+**Heal.** `go_pc`'s Fly path dies in `ensure_outdoors`: the
+generic `_exit_building` assumes a south door mat and wanders
+PokemonMansion1F from (9,26) to (9,19) — the stairs — without
+ever leaving. The storyline's bespoke `rr._exit_mansion` exits
+cleanly, and with the player outdoors every remaining step of
+the quest succeeds (Fly to Fuchsia, ride, `heal_party` — all
+replayed true). One missing dispatch in the quest layer.
+
+**Ditto.** (1) `_pair_candidates` chose pacing pairs by the
+modal-tile heuristic; Route 23's modal walkable tile is 35,
+the road. Its grass — the PLATEAU tileset's encounter tile —
+is 0x45 (read from the engine itself: `wGrassTile` is 82 on
+OVERWORLD maps, 69 on Route 23; source
+`data/tilesets/tileset_headers.asm`). Pacing on road tiles is
+sterile: micro-pacing verified the player oscillates correctly
+and 150+ paces produced zero encounters (Repel excluded —
+`wRepelRemainingSteps` = 0). (2) The scan-order tiebreak
+picked the far-north pairs (y≤6) from the south entry (7,139).
+(3) Even fixed, Route 23's only grass (y44–69) sits in a middle
+segment walled off by gatehouse warps from BOTH entries, and
+`_walk_fighting` walks within a segment: from the Indigo entry
+the fixed selector picks true grass pairs and the walk still
+cannot move the player. Ditto on Route 23 belongs to
+`route23_passage` leg machinery, not to a quest fix. A second
+travel gap surfaced on the way: catch_wild abra @ Route 24
+failed offline with *"could not reach habitat Route24"* —
+`_go_map`'s `_GATEWAYS` table lists dungeon prefixes only, and
+the generic ride cannot cross Route 23's segments from Indigo,
+so ordinary routes have no Fly fallback. Named, not fixed.
+
+### 46.3 The fixes (both trivial, both test-pinned)
+
+- **`ensure_outdoors`** falls back to `rr._exit_mansion` when
+  the generic exit leaves the player inside a PokemonMansion
+  map (a no-op off 1F, so it can only help).
+- **`_pair_candidates`** selects encounter ground properly:
+  new `Data.grass_tile` parses `tileset_headers.asm` (the
+  `wGrassTile` source); when the map's tileset has a grass
+  tile and walkable pairs exist on it, only grass pairs
+  qualify; ordering is by world-model BFS distance from the
+  player's tile, and BFS-unreachable pairs are dropped when a
+  reachable one exists. The modal heuristic remains the
+  fallback (cave tilesets roll encounters on every step).
+- Tests: `DataTests.test_grass_tiles`,
+  `PairCandidateTests` (grass-only picks, nearest first,
+  unreachable dropped, modal fallback),
+  `EnsureOutdoorsTests` (Mansion fallback, no fallback
+  elsewhere, already-outside). **Suite 337/337** (330 + 7).
+
+### 46.4 Re-proofs: runB (heal) and runC (catch) — and the rewind
+
+**runB.** Resumed runA's ckpt29 copy at r22-rival; the heal
+directive was appended to the live channel before Start (the
+web-manual gate holds all service points until Start). Serviced
+at the first boundary and **EXECUTED in ~3 s**: *"party healed
+at FuchsiaPokecenter"*, postcondition RAM-verified by the
+quest. (The driver log's 201 s "wait" is gate time: the probe
+driver's first Start POST used a wrong endpoint and was
+answered `{'ok': False}`; the quest serviced within seconds of
+the corrected Start. A probe-driver bug, recorded here so the
+number is never misread as service latency.)
+
+**runC.** Resumed the soak lineage's ckpt13-dojo (Saffron,
+dex 17) at fuchsia; catch_wild mankey, area "Route 6",
+appended pre-Start. **EXECUTED at the first boundary, 15.0 s
+from Start**: *"MANKEY caught on Route6 (3 encounters, best
+slot 9.8%)"*, dex 17→18 in the quest's own snap. Route 6's
+grass is same-segment from the ride deposit — the shape of
+habitat the quest machinery handles end-to-end.
+
+**The rewind — this probe's sharpest finding.** In both
+re-proofs the phase after the diversion failed its first
+attempt *from the diversion's end position*, and the runner's
+phase retry restored the phase-start checkpoint — the
+PRE-DIVERSION state:
+
+- runB: r22-rival is written for a Mansion start; from
+  FuchsiaCity (19,28) its opening `_ride_or_cross` to the
+  Cinnabar PC never landed (attempt 1 failed after 376 s;
+  offline, the same ride from the reproduced post-heal state
+  does not return within 200 s). Retry from the pre-heal
+  checkpoint completed the phase in 17 s; victory-road
+  crossed after it (68.4 s).
+- runC: `_ph_fuchsia`'s first leg (`fuchsia_road`) bailed
+  within a second from the catch's end position (Route 6).
+  The retry restored the pre-catch checkpoint; the driver's
+  stop then halted the retried timeline. `runC/stopped.state`
+  is SaffronCity, **dex 17, MANKEY not owned** — the catch's
+  only durable records are its audit row and quest log line.
+
+So: **a diversion is only as durable as the next phase's first
+attempt.** A failed attempt rewinds every diversion serviced
+at that boundary. For runB's heal that was benign (the phase
+re-heals on its own path); for runC's catch the specimen is
+simply gone from the lineage. Mitigation direction, not built:
+take a fresh phase-start checkpoint after servicing boundary
+directives, so retries restore the post-diversion state.
+(Channel footnote: the stop directive's shape is
+`{"action": "stop"}`; two `{"control": "stop"}` lines posted
+during runB were audited *malformed* and ignored — the channel
+fails safe and says so.)
+
+### 46.5 Goal-shaped vs quest-shaped steering
+
+- **Goals (§45)** are open-ended movement: the executor walks
+  the world model, the retry loop absorbs battles and dialogs,
+  and refusals are route-capability statements ("no route
+  without fly, surf"). A goal leaves the player wherever the
+  destination is — usually where the storyline expects to be.
+- **Quests** are leg-primitive transactions with semantic
+  pre/postconditions (owned, balls, box headroom, full HP),
+  each carrying its own travel logic (Fly-only travel; `go_pc`'s
+  town table with a Fuchsia default; `_go_map`'s ride plus a
+  dungeons-only gateway table). When their assumptions match
+  the situation they are faster and safer than goals — heal
+  serviced in ~3 s with a verified postcondition; the Mankey
+  catch in 15 s with dex evidence. When they don't, they fail
+  at the assumption, not the execution: a building-exit shape,
+  a gateway table, an encounter-ground heuristic. And a quest's
+  end position is wherever its internals leave the player
+  (heal → a Fuchsia street) — the next phase's start assumptions
+  are not part of the quest contract, which is exactly what
+  §46.4's retries exposed.
+- Rule of thumb: steer movement and open-ended errands with
+  goals; steer well-formed transactions with quests, after
+  verifying their preconditions from RAM — and check where the
+  quest will leave the player before spending a boundary on it.
+
+### 46.6 Residual gaps
+
+- Diversion durability vs phase retries (§46.4) — the open
+  structural item; mitigation sketched, not built.
+- `_go_map`'s gateway table covers dungeons only; catch_wild
+  travel is dependable only for habitats the generic ride can
+  reach from the run's position (or behind a listed gateway).
+- Warp-segmented habitats (Route 23's grass) need warp-aware
+  within-map walking — leg machinery, out of quest scope.
+- `go_pc`'s non-local default is Fuchsia regardless of
+  proximity; from the Mansion that choice also stranded the
+  next phase. A nearest-PC choice is an open design question.
+- Each quest completion here rests on one live servicing;
+  a diversion followed by a first-attempt phase completion
+  from the diversion's own end position is demonstrated for
+  travel (runA) and for goals (§45), not yet for heal/catch.

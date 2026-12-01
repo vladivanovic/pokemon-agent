@@ -13,6 +13,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -192,6 +194,20 @@ class DataTests(unittest.TestCase):
         self.assertEqual(
             self.d.ledger["prizes"]["PORYGON"]["coins"], 9999)
 
+    def test_grass_tiles(self):
+        # probe185: the engine's per-tileset encounter tile
+        # (tileset_headers.asm -> wGrassTile), resolved under
+        # the world model's tileset spellings too.
+        d = self.d
+        self.assertEqual(d.grass_tile("OVERWORLD"), 0x52)
+        self.assertEqual(d.grass_tile("Overworld"), 0x52)
+        self.assertEqual(d.grass_tile("PLATEAU"), 0x45)
+        self.assertEqual(d.grass_tile("FOREST"), 0x20)
+        self.assertIsNone(d.grass_tile("POKECENTER"))
+        self.assertIsNone(d.grass_tile("CAVERN"))
+        self.assertIsNone(d.grass_tile("NOPE"))
+        self.assertIsNone(d.grass_tile(None))
+
 
 class FakeQuestHost:
     """Channel host that serves quests (the Ctx protocol)."""
@@ -360,6 +376,175 @@ class WatchdogTests(unittest.TestCase):
             emu=emu,
             state=lambda: SimpleNamespace(party=party))
         self.assertIsNone(quests._fly_carrier(ctx))
+
+
+class _StubGM:
+    """A GameMap-shaped stub: tiles grid, 0 = wall."""
+
+    def __init__(self, tiles, tileset="OVERWORLD"):
+        self.tiles = tiles
+        self.h = len(tiles)
+        self.w = len(tiles[0]) if tiles else 0
+        self.tileset = tileset
+        self.warps = []
+
+    def tile_walkable(self, x, y):
+        return 0 <= x < self.w and 0 <= y < self.h \
+            and self.tiles[y][x] != 0
+
+
+class _StubWorld:
+    def __init__(self, gm, map_id=7):
+        self.maps = {map_id: gm}
+        self._gm = gm
+
+    def tile_paths_from(self, map_id, start, targets):
+        from collections import deque
+        gm = self._gm
+        prev = {start: None}
+        q = deque([start])
+        while q:
+            cur = q.popleft()
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                n = (cur[0] + dx, cur[1] + dy)
+                if n not in prev and gm.tile_walkable(*n):
+                    prev[n] = cur
+                    q.append(n)
+        out = {}
+        for t in targets:
+            if t in prev:
+                path, cur = [], t
+                while cur is not None:
+                    path.append(cur)
+                    cur = prev[cur]
+                out[t] = path[::-1]
+        return out
+
+
+class _StubData:
+    def __init__(self, grass):
+        self._grass = grass
+
+    def grass_tile(self, tileset):
+        return self._grass
+
+
+def _pair_test_map():
+    """14x12: tile 35 path everywhere; grass (82) patches far
+    north (y1-2) and near south (y10-11); a walled-off grass
+    patch at y4-5, x9-10 ringed by walls."""
+    tiles = [[35] * 12 for _ in range(14)]
+    for y in (1, 2):
+        for x in range(1, 5):
+            tiles[y][x] = 82
+    for y in (10, 11):
+        for x in range(7, 10):
+            tiles[y][x] = 82
+    for y in (4, 5):
+        for x in (9, 10):
+            tiles[y][x] = 82
+    for x in range(8, 12):
+        tiles[3][x] = 0
+        tiles[6][x] = 0
+    for y in (4, 5):
+        tiles[y][8] = 0
+        tiles[y][11] = 0
+    return tiles
+
+
+class PairCandidateTests(unittest.TestCase):
+    """probe185: _pair_candidates must pick encounter ground,
+    nearest reachable first - not the modal path tile at the
+    far end of the map."""
+
+    def _ctx(self, tiles, grass=82, player=(5, 12)):
+        gm = _StubGM(tiles)
+        world = _StubWorld(gm)
+        patch = mock.patch.object(
+            quests, "data", lambda: _StubData(grass))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return SimpleNamespace(
+            world=world,
+            state=lambda: SimpleNamespace(map_id=7,
+                                          x=player[0],
+                                          y=player[1])), gm
+
+    def test_grass_pairs_only_nearest_first(self):
+        ctx, gm = self._ctx(_pair_test_map())
+        picked = quests._pair_candidates(ctx, 7)
+        self.assertTrue(picked)
+        for a, b in picked:
+            self.assertEqual(gm.tiles[a[1]][a[0]], 82)
+            self.assertEqual(gm.tiles[b[1]][b[0]], 82)
+        # nearest patch (south, y>=10) leads, not the far one
+        self.assertGreaterEqual(picked[0][0][1], 10)
+
+    def test_unreachable_grass_dropped_when_reachable_exists(self):
+        ctx, gm = self._ctx(_pair_test_map())
+        picked = quests._pair_candidates(ctx, 7)
+        for a, _b in picked:
+            self.assertNotIn(a, [(9, 4), (10, 4), (9, 5),
+                                 (10, 5)])
+
+    def test_modal_fallback_without_grass_tile(self):
+        ctx, gm = self._ctx(_pair_test_map(), grass=None)
+        picked = quests._pair_candidates(ctx, 7)
+        self.assertTrue(picked)
+        for a, b in picked:
+            self.assertEqual(gm.tiles[a[1]][a[0]], 35)
+            self.assertEqual(gm.tiles[b[1]][b[0]], 35)
+
+
+class _EOCtx:
+    def __init__(self, name):
+        self.world = SimpleNamespace(
+            is_outside=lambda mid: self._outside,
+            map_name=lambda mid: name)
+        self._outside = False
+        self.emu = None
+        self.ex = None
+
+    def state(self):
+        return SimpleNamespace(map_id=3)
+
+
+class EnsureOutdoorsTests(unittest.TestCase):
+    """probe185: the Mansion's bespoke exit is the fallback
+    when the generic building exit cannot leave."""
+
+    def test_mansion_fallback(self):
+        ctx = _EOCtx("PokemonMansion1F")
+        calls = []
+
+        def fake_mansion(emu, ex):
+            calls.append(1)
+            ctx._outside = True
+            return True
+
+        with mock.patch.object(quests.rr, "_exit_building",
+                               lambda *a: False), \
+                mock.patch.object(quests.rr, "_exit_mansion",
+                                  fake_mansion):
+            self.assertTrue(quests.ensure_outdoors(ctx))
+        self.assertEqual(calls, [1])
+
+    def test_no_mansion_fallback_elsewhere(self):
+        ctx = _EOCtx("ViridianPokecenter")
+        with mock.patch.object(quests.rr, "_exit_building",
+                               lambda *a: False), \
+                mock.patch.object(
+                    quests.rr, "_exit_mansion",
+                    side_effect=AssertionError("called")):
+            self.assertFalse(quests.ensure_outdoors(ctx))
+
+    def test_already_outside(self):
+        ctx = _EOCtx("PokemonMansion1F")
+        ctx._outside = True
+        with mock.patch.object(
+                quests.rr, "_exit_building",
+                side_effect=AssertionError("called")):
+            self.assertTrue(quests.ensure_outdoors(ctx))
 
 
 if __name__ == "__main__":
