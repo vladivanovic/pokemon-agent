@@ -51,10 +51,12 @@ os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 
 import argparse
 import io
+import json
 import sys
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -62,6 +64,7 @@ from typing import Callable, Optional
 # carries every ported phase function this runner sequences.
 import run_real as rr
 from agent.executor import Executor, SmartFightPolicy
+from agent.goals import validate_goal
 from agent.memory import EpisodicMemory
 from agent.planner import ChecklistPlanner, LLMPlanner
 from agent.pyboy_emu import PyBoyEmulator
@@ -89,6 +92,20 @@ class _OneShotPlanner:
         return goal
 
 
+# Bounds for re-proposing ONE external goal inside Ctx.execute_goal
+# (docs S45). Sized from probe183's attrition data, not guessed: a
+# journey advances one battle/dialog interruption per executor run,
+# and the longest single-goal journeys a directive can plausibly
+# ask for - a full Mt. Moon crossing, ~300 steps at cave encounter
+# rates - burn roughly 15-25 runs, so 30 leaves headroom without
+# pretending to be infinite. The no-progress bound is the real
+# brake: 3 consecutive attempts ending on the exact tile they
+# started on means the situation is not changing, and no cap size
+# fixes that.
+GOAL_MAX_ATTEMPTS = 30
+GOAL_NO_PROGRESS_LIMIT = 3
+
+
 # ---------------------------------------------------------------- ctx
 
 class Ctx:
@@ -111,6 +128,7 @@ class Ctx:
         # Live redirect channel (directives.py); None until enabled.
         self.channel = None
         self.directives_path: Optional[Path] = None
+        self.audit_path: Optional[Path] = None
         # Wall time of the frame hook's last channel peek.
         self._hook_last = 0.0
 
@@ -169,25 +187,183 @@ class Ctx:
     def read_state(self):
         return self.state()
 
-    def execute_goal(self, goal):
-        """Run ONE already-validated external goal through the
-        executor's own loop (planner swapped for a one-shot), so the
-        redirect gets the same battle/dialog handling and outcome
-        recording as any storyline goal. Returns (success, detail).
+    @staticmethod
+    def _goal_satisfied(goal, state) -> bool:
+        """RAM truth: is the player standing where this goto goal
+        points? Map-level goals are satisfied by being on the map;
+        xy goals need the exact tile."""
+        if state.map_id != goal.target_map:
+            return False
+        if goal.target_xy is None:
+            return True
+        return (state.x, state.y) == tuple(goal.target_xy)
+
+    def _audit_attempt(self, goal, attempt, result, detail) -> None:
+        """One line per execute_goal attempt in the directives
+        audit, next to the channel's own per-directive record: a
+        diverted goal's retry history stays exactly-once and
+        inspectable (docs S45). No-op until the channel is enabled
+        (audit_path set by enable_directives)."""
+        if self.audit_path is None:
+            return
+        record = {
+            "kind": "directive-attempt",
+            "t": time.time(),
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "source": "external",
+            "goal": goal.key(),
+            "target_map_name": self.world.map_name(goal.target_map),
+            "attempt": attempt,
+            "result": result,
+            "detail": detail,
+        }
+        self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.audit_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+
+    def execute_goal(self, goal, max_attempts=None,
+                     no_progress_limit=None):
+        """Run ONE already-validated external goal to completion,
+        re-proposing it the way the storyline loop does (docs S45).
+
+        A single Executor.run(max_goals=1) treats the first battle
+        or dialog that interrupts the journey walk as terminal
+        "stuck" - probe183's diversions died 0/4 on exactly that,
+        while the storyline survives the identical behaviour by
+        re-proposing every round (the opening loop settles, forgives
+        the goal and goes again; positions advance between rounds).
+        This loop mirrors that discipline for one external goal,
+        bounded two ways: at most `max_attempts` executor runs, and
+        at most `no_progress_limit` consecutive attempts that end
+        on the exact tile they started on. Before every attempt the
+        goal is re-validated against live RAM: a goal that has
+        become satisfied returns success without an executor run,
+        and a goal the validator now refuses stops the loop with
+        that verdict - attempts are never forced past the gate.
+        "blocked" outcomes (a validator refusal inside the
+        executor, or its event/macro verdict) are terminal, not
+        retried. A blackout is an ordinary state change: the retry
+        re-validates from the heal point and walks again, exactly
+        as a storyline round would. A stop directive that lands
+        mid-diversion aborts the loop between attempts, so the
+        channel's service() can halt the run at once. Every attempt
+        is noted and written to the directives audit (kind
+        "directive-attempt"). Returns (success, detail).
         (The DirectiveChannel host protocol - directives.py.)"""
+        if max_attempts is None:
+            max_attempts = GOAL_MAX_ATTEMPTS
+        if no_progress_limit is None:
+            no_progress_limit = GOAL_NO_PROGRESS_LIMIT
         ex = self.ex
-        old = ex.planner
-        ex.planner = _OneShotPlanner(goal)
-        try:
-            result = ex.run(max_goals=1)
-        finally:
-            ex.planner = old
-        if result.goals_done >= 1:
-            return True, "executor: complete"
-        entry = result.log[-1] if result.log else {}
-        detail = entry.get("error") or "; ".join(
-            entry.get("problems", [])) or result.status
-        return False, f"executor: {result.status}: {detail}"
+        goal_name = self.world.map_name(goal.target_map)
+        state = self.state()
+        if self._goal_satisfied(goal, state):
+            detail = (f"executor: goal already satisfied at "
+                      f"{goal_name} ({state.x},{state.y}) - "
+                      "no executor run needed")
+            self.note(f"DIRECTIVE {goal.key()}: {detail}")
+            self._audit_attempt(goal, 0, "satisfied", detail)
+            return True, detail
+        streak = 0
+        attempt = 0
+        while True:
+            attempt += 1
+            verdict = validate_goal(goal, self.state(), self.world,
+                                    self.memory)
+            if not verdict.ok:
+                why = "; ".join(verdict.problems)
+                detail = (f"validator refused before attempt "
+                          f"{attempt}: {why}")
+                self.note(f"DIRECTIVE {goal.key()} attempt "
+                          f"{attempt}: REFUSED - {why}")
+                self._audit_attempt(goal, attempt, "refused", detail)
+                return False, detail
+            start = self.state()
+            start_fp = (start.map_id, start.x, start.y)
+            old = ex.planner
+            ex.planner = _OneShotPlanner(goal)
+            try:
+                result = ex.run(max_goals=1)
+            finally:
+                ex.planner = old
+            entry = result.log[-1] if result.log else {}
+            if result.goals_done >= 1:
+                st = self.state()
+                detail = (f"executor: complete after {attempt} "
+                          f"attempt(s); at "
+                          f"{self.world.map_name(st.map_id)} "
+                          f"({st.x},{st.y})")
+                self.note(f"DIRECTIVE {goal.key()} attempt "
+                          f"{attempt}: complete")
+                self._audit_attempt(goal, attempt, "complete", detail)
+                return True, detail
+            detail0 = entry.get("error") or "; ".join(
+                entry.get("problems", [])) or result.status
+            base = f"executor: {result.status}: {detail0}"
+            self._audit_attempt(goal, attempt, result.status, base)
+            if result.status == "blocked":
+                # Terminal: a validator refusal inside the executor
+                # or its event/macro verdict. Satisfaction first -
+                # for a travel goal, standing on the target map IS
+                # the arrival the executor calls an event.
+                st = self.state()
+                if self._goal_satisfied(goal, st):
+                    detail = (f"executor: arrived at {goal_name} "
+                              f"({st.x},{st.y}) after {attempt} "
+                              f"attempt(s) (executor verdict: "
+                              f"{detail0})")
+                    self.note(f"DIRECTIVE {goal.key()} attempt "
+                              f"{attempt}: satisfied")
+                    return True, detail
+                self.note(f"DIRECTIVE {goal.key()} attempt "
+                          f"{attempt}: blocked (terminal)")
+                return False, base
+            if result.status not in ("stuck", "step_limit"):
+                self.note(f"DIRECTIVE {goal.key()} attempt "
+                          f"{attempt}: {result.status} (not "
+                          "retryable; not guessing)")
+                return False, base
+            # Stuck-class failure: settle the way the storyline
+            # loop does, then judge progress before re-proposing.
+            self.emu.wait_free()
+            st = self.state()
+            if self._goal_satisfied(goal, st):
+                detail = (f"executor: arrived at {goal_name} "
+                          f"({st.x},{st.y}) after {attempt} "
+                          "attempt(s)")
+                self.note(f"DIRECTIVE {goal.key()} attempt "
+                          f"{attempt}: satisfied")
+                return True, detail
+            end_fp = (st.map_id, st.x, st.y)
+            streak = streak + 1 if end_fp == start_fp else 0
+            here = (f"{self.world.map_name(st.map_id)} "
+                    f"({st.x},{st.y})")
+            self.note(f"DIRECTIVE {goal.key()} attempt "
+                      f"{attempt}/{max_attempts}: {base} - at "
+                      f"{here}, no-progress streak {streak}")
+            if streak >= no_progress_limit:
+                return False, (
+                    f"{base} - no progress in {streak} consecutive "
+                    f"attempts (still at {here}); giving up after "
+                    f"{attempt} attempt(s)")
+            if attempt >= max_attempts:
+                return False, (
+                    f"{base} - attempt budget exhausted "
+                    f"({max_attempts}); still at {here}")
+            if self.channel is not None:
+                stop_pending, _paused = \
+                    self.channel.pending_controls()
+                if stop_pending:
+                    return False, (
+                        f"{base} - aborted before attempt "
+                        f"{attempt + 1}: a stop directive is "
+                        "pending; service() will halt the run")
+            # The storyline's own move (opening loop): the round
+            # changed the situation - a battle was fought, a dialog
+            # cleared, the position attrited - so the validator's
+            # failure budget for this goal starts fresh.
+            if self.memory is not None:
+                self.memory.forgive(goal.key())
 
     def execute_quest(self, name, args):
         """Run ONE named side quest (quests.py) against the
@@ -210,12 +386,13 @@ class Ctx:
     def enable_directives(self, path) -> None:
         from directives import DirectiveChannel
         self.directives_path = Path(path)
+        self.audit_path = self.out_dir / "directives-audit.jsonl"
         self.channel = DirectiveChannel(
             self.directives_path,
             self.out_dir / "directives.offset",
             host=self,
             slog=SupervisorLog(self.out_dir / "supervisor_log.jsonl"),
-            audit_path=self.out_dir / "directives-audit.jsonl")
+            audit_path=self.audit_path)
         self.note(f"DIRECTIVES live channel on {self.directives_path} "
                   f"(consumed offset {self.channel.source.offset}; "
                   "append JSON lines to redirect - see README)")

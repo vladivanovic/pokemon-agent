@@ -278,6 +278,226 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(host2.executed, [])
 
 
+class ScriptedState:
+    """Minimal GameState stand-in: what validate_goal and
+    Ctx.execute_goal read (map, tile, badges, capabilities)."""
+
+    def __init__(self, world, map_name, xy=(5, 6), caps=()):
+        self.map_id = world.map_id(map_name)
+        self.x, self.y = xy
+        self.badges = set()
+        self._caps = set(caps)
+        self.in_battle = False
+        self.in_dialog = False
+
+    def capabilities(self):
+        return set(self._caps)
+
+
+class ScriptedEmu:
+    def __init__(self, state):
+        self._state = state
+        self.waits = 0
+
+    def read_state(self):
+        return self._state
+
+    def set_state(self, state):
+        self._state = state
+
+    def wait_free(self):
+        self.waits += 1
+
+
+class ScriptedExecutor:
+    """ex.run(max_goals=1) outcomes scripted per call. Each entry
+    is (status, goals_done, log_entry, effect); effect(emu) runs
+    just before the result returns - it moves the player, drops a
+    capability, or does nothing (a stalled attempt)."""
+
+    def __init__(self, emu, script):
+        self.planner = None
+        self.emu = emu
+        self.script = list(script)
+        self.calls = 0
+
+    def run(self, max_goals=1):
+        self.calls += 1
+        status, done, entry, effect = self.script.pop(0)
+        if effect is not None:
+            effect(self.emu)
+        return SimpleNamespace(status=status, goals_done=done,
+                               log=[entry] if entry else [])
+
+
+def _stuck(error="battle interrupted walk"):
+    return ("stuck", 0, {"error": error}, None)
+
+
+class ExecuteGoalRetryTests(unittest.TestCase):
+    """Ctx.execute_goal's bounded re-proposal loop (docs S45): the
+    fix for probe183's 0/4 diversions. Scripted executor, real
+    validator, real world - the loop's bounding decisions are
+    what's pinned here; the live journeys are probe184's job."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.w = default_world()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _ctx(self, emu, ex):
+        ctx = fg.Ctx("unused.gbc", self.tmp.name)
+        ctx.emu = emu
+        ctx.ex = ex
+        ctx.memory = EpisodicMemory()
+        ctx.audit_path = Path(self.tmp.name) / "directives-audit.jsonl"
+        return ctx
+
+    def _audit(self, ctx):
+        if not ctx.audit_path.exists():
+            return []
+        return [json.loads(l) for l in
+                ctx.audit_path.read_text().splitlines()]
+
+    def _goal(self, name):
+        from agent.goals import Goal
+        return Goal("goto", self.w.map_id(name))
+
+    def test_success_on_a_later_attempt(self):
+        w = self.w
+        emu = ScriptedEmu(ScriptedState(w, "PalletTown", (5, 6)))
+        route1 = ScriptedState(w, "Route1", (10, 20))
+        route1b = ScriptedState(w, "Route1", (10, 30))
+        viridian = ScriptedState(w, "ViridianCity", (4, 4))
+        ex = ScriptedExecutor(emu, [
+            ("stuck", 0, {"error": "battle interrupted walk"},
+             lambda e: e.set_state(route1)),
+            ("stuck", 0, {"error": "dialog interrupted walk"},
+             lambda e: e.set_state(route1b)),
+            ("complete", 1, {}, lambda e: e.set_state(viridian)),
+        ])
+        ctx = self._ctx(emu, ex)
+        goal = self._goal("ViridianCity")
+        ok, detail = ctx.execute_goal(goal)
+        self.assertTrue(ok, detail)
+        self.assertEqual(ex.calls, 3)
+        self.assertIn("complete after 3 attempt(s)", detail)
+        self.assertEqual(
+            [r["result"] for r in self._audit(ctx)],
+            ["stuck", "stuck", "complete"])
+        self.assertEqual(
+            [r["attempt"] for r in self._audit(ctx)], [1, 2, 3])
+        # storyline parity: the goal was forgiven after each
+        # stuck attempt, so the validator's budget resets.
+        forgives = [e for e in ctx.memory.events
+                    if e["kind"] == "forgive"
+                    and e["goal"] == goal.key()]
+        self.assertEqual(len(forgives), 2)
+
+    def test_no_progress_goal_fails_bounded(self):
+        w = self.w
+        emu = ScriptedEmu(ScriptedState(w, "PalletTown", (5, 6)))
+        ex = ScriptedExecutor(emu, [_stuck() for _ in range(10)])
+        ctx = self._ctx(emu, ex)
+        ok, detail = ctx.execute_goal(self._goal("ViridianCity"))
+        self.assertFalse(ok)
+        # 3 consecutive attempts ending on their start tile: the
+        # no-progress brake fires long before the attempt cap.
+        self.assertEqual(ex.calls, fg.GOAL_NO_PROGRESS_LIMIT)
+        self.assertIn("no progress in 3 consecutive attempts",
+                      detail)
+        self.assertEqual(len(self._audit(ctx)), ex.calls)
+
+    def test_attempt_cap_respected(self):
+        w = self.w
+        emu = ScriptedEmu(ScriptedState(w, "Route1", (10, 20)))
+        spots = [ScriptedState(w, "Route1", (10, 22)),
+                 ScriptedState(w, "Route1", (10, 20))]
+        script = []
+        for i in range(10):
+            target = spots[i % 2]
+            script.append(("stuck", 0,
+                           {"error": "battle interrupted walk"},
+                           lambda e, t=target: e.set_state(t)))
+        ex = ScriptedExecutor(emu, script)
+        ctx = self._ctx(emu, ex)
+        ok, detail = ctx.execute_goal(self._goal("ViridianCity"),
+                                      max_attempts=5)
+        self.assertFalse(ok)
+        self.assertEqual(ex.calls, 5)
+        self.assertIn("attempt budget exhausted (5)", detail)
+
+    def test_mid_retry_validator_refusal_stops_at_once(self):
+        w = self.w
+        state = ScriptedState(w, "PalletTown", (5, 6), caps={"surf"})
+        emu = ScriptedEmu(state)
+
+        def drop_surf(e):
+            e.read_state()._caps = set()
+
+        ex = ScriptedExecutor(emu, [
+            ("stuck", 0, {"error": "battle interrupted walk"},
+             drop_surf),
+            _stuck(),
+        ])
+        ctx = self._ctx(emu, ex)
+        ok, detail = ctx.execute_goal(self._goal("CinnabarIsland"))
+        self.assertFalse(ok)
+        # attempt 2 never ran: re-validation refused it first.
+        self.assertEqual(ex.calls, 1)
+        self.assertIn("validator refused before attempt 2", detail)
+        self.assertIn("surf", detail)
+        self.assertEqual(self._audit(ctx)[-1]["result"], "refused")
+
+    def test_blocked_is_terminal_not_retried(self):
+        w = self.w
+        emu = ScriptedEmu(ScriptedState(w, "PalletTown", (5, 6)))
+        ex = ScriptedExecutor(emu, [
+            ("blocked", 0,
+             {"problems": ["no route to ViridianCity at all"]}, None),
+            ("complete", 1, {}, None),
+        ])
+        ctx = self._ctx(emu, ex)
+        ok, detail = ctx.execute_goal(self._goal("ViridianCity"))
+        self.assertFalse(ok)
+        self.assertEqual(ex.calls, 1)
+        self.assertTrue(detail.startswith("executor: blocked"))
+
+    def test_already_satisfied_needs_no_executor_run(self):
+        w = self.w
+        emu = ScriptedEmu(ScriptedState(w, "ViridianCity", (4, 4)))
+        ex = ScriptedExecutor(emu, [])
+        ctx = self._ctx(emu, ex)
+        ok, detail = ctx.execute_goal(self._goal("ViridianCity"))
+        self.assertTrue(ok, detail)
+        self.assertEqual(ex.calls, 0)
+        self.assertIn("already satisfied", detail)
+        records = self._audit(ctx)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["result"], "satisfied")
+        self.assertEqual(records[0]["attempt"], 0)
+
+    def test_stop_pending_aborts_between_attempts(self):
+        w = self.w
+        emu = ScriptedEmu(ScriptedState(w, "PalletTown", (5, 6)))
+        route1 = ScriptedState(w, "Route1", (10, 20))
+        ex = ScriptedExecutor(emu, [
+            ("stuck", 0, {"error": "battle interrupted walk"},
+             lambda e: e.set_state(route1)),
+            ("complete", 1, {}, None),
+        ])
+        ctx = self._ctx(emu, ex)
+        ctx.channel = SimpleNamespace(
+            pending_controls=lambda: (True, False))
+        ok, detail = ctx.execute_goal(self._goal("ViridianCity"))
+        self.assertFalse(ok)
+        self.assertEqual(ex.calls, 1)
+        self.assertIn("stop directive is pending", detail)
+
+
 class SimExecutionTests(unittest.TestCase):
     """The full path on the sim seam: parse -> validate -> the
     executor's own loop walks the goal (Pallet -> Viridian)."""

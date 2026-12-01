@@ -5442,3 +5442,187 @@ the audit for hook-enforced actions is deferred.
 
 **Tests**: suite 323/323 (313 + 10: PeekTests x3,
 FrameHookTests x6, WebDoorTests quest acceptance x1).
+
+## 45. Re-proposal fix: directive goals retry like the storyline (probe184, 2026-12-01)
+
+Vlad's decision after §44 (diversion 0/4): teach `Ctx.execute_goal`
+the storyline's own trick — re-propose — bounded and audited. Built
+the same day; proven in probe184 (throwaway lineage; canonical
+probe178 untouched, sha256 re-verified after).
+
+### 45.1 Design
+
+`Ctx.execute_goal` (play_full_game.py) was a single
+`Executor.run(max_goals=1)`; the executor's journey walk treats the
+first battle/dialog interruption as terminal "stuck", so every
+diverted goal died on its first interruption. It is now a bounded
+retry loop around that same single run:
+
+1. **Satisfaction pre-check.** If RAM already shows the goal met
+   (on the target map, and on the exact tile when `target_xy` is
+   set), return success with 0 attempts. This converts §44 goal
+   #4's misleading "blocked: event/macro required" — which fired
+   because the executor could already see the agent standing on
+   the target map — into the correct arrival verdict.
+2. **Re-validate before every attempt.** `validate_goal` runs
+   against live RAM ahead of each `Executor.run`. A refusal stops
+   the loop at once with the validator's reason (a goal that became
+   invalid, unreachable, or failure-suppressed mid-retry is never
+   forced). The channel's own admission validation is unchanged.
+3. **Fresh one-shot planner per attempt.** `_OneShotPlanner`
+   latches after a single propose; a new instance is installed for
+   every attempt and the previous planner is restored in a
+   `finally`, exactly as the old code did once.
+4. **Verdicts.** `goals_done >= 1` → success. `blocked` and any
+   unrecognised status → terminal, no retry (blocked means "an
+   event/macro, not movement" — retrying movement cannot fix it;
+   the satisfaction check gets one last look first). Only `stuck`
+   and `step_limit` retry — the interruption class.
+5. **Settle + forgive between attempts.** After a retryable
+   failure the loop waits for the emulator to be free
+   (`emu.wait_free()`), re-checks satisfaction, then calls
+   `memory.forgive(goal.key())` — mirroring `_opening_loop`, whose
+   per-round forgive is precisely what keeps the validator's
+   failure suppression (≥2 failures per goal key under an unchanged
+   state signature) from rejecting the storyline's own retries.
+   A pending stop in the channel aborts the loop between attempts
+   so `service()` can halt the run.
+6. **Blackout.** No special case: a blackout is an ordinary state
+   change. The next attempt re-validates from the heal point and
+   walks from there — the storyline's semantics verbatim.
+7. **Audit.** Every attempt writes one JSONL record
+   (`kind: "directive-attempt"`: goal key, target map, attempt
+   number, executor verdict, detail) to the run's
+   `directives-audit.jsonl`, alongside the channel's own outcome
+   record, so a diverted goal's retry history is exactly-once and
+   inspectable after the fact.
+
+**Semantics fence.** The change is confined to `execute_goal`,
+which only the directive/supervisor channel calls. The storyline
+loop (`_opening_loop` and everything it drives) is untouched;
+§45.3's opening-phase timings confirm the behaviour class is
+unchanged.
+
+### 45.2 The bound, and why
+
+`GOAL_MAX_ATTEMPTS = 30`, `GOAL_NO_PROGRESS_LIMIT = 3` (module
+constants, overridable per call). Sizing from §44's attrition data,
+not a guess: the storyline's cascade phase needed ~116 executor
+rounds for a journey containing two full Mt. Moon crossings plus a
+gym campaign — journeys are consumed in chunks of interruption.
+The longest single goal the channel can plausibly be handed (a
+full Mt. Moon crossing, ~300 steps at cave encounter rates) burns
+roughly 15–25 executor runs; 30 gives that journey headroom
+without letting a hopeless goal run for the storyline's hundreds
+of rounds. The no-progress rule is the real brake: an attempt that
+ends on the exact tile it started (map + x + y) increments a
+streak, any movement resets it, and 3 consecutive no-progress
+attempts stop the goal with an honest failure — the situation is
+demonstrably not changing. A goal that keeps moving may use its
+full budget. Known limit, stated plainly: the fingerprint is tile
+identity, not net approach, so an oscillating goal (pushed back
+and forth between two tiles) would burn the whole budget before
+failing — bounded (~minutes), never infinite.
+
+### 45.3 Proof (probe184)
+
+Same protocol as §44 — fresh boot, HTTP directives, mid-cascade
+injection — on the fixed code. Two harness notes first, because
+they shaped the runs:
+
+- **The viewer's `/state.json` is not a passive read.**
+  `PyBoyEmulator.read_state()` ticks the emulator (up to ~320
+  frames) whenever it detects a warp, to settle coordinates — and
+  the web server calls it from its HTTP thread, unsynchronised
+  with the main thread. Polling it at 0.5–1 s wedged four of five
+  polling-driven boots in probe184 (frozen frame, spinning CPU:
+  once mid-boulder at Route2 (7,71); twice inside the intro, whose
+  counted-not-sensed button cadence desyncs under interleaved
+  ticks; once mid-Mt. Moon). This hazard pre-dates the fix (§44's
+  runs polled gently and were lucky); the fix's code runs only on
+  the main thread at service points and cannot cause it. runA
+  below polled at 1 s only from the cascade onward; runF used
+  **zero** state polls — progress.log + the audit file only — and
+  ran clean. Future drivers should file-watch or poll sparingly;
+  locking/guarding `read_state` is future work, deliberately not
+  bundled into this fix.
+- runA's Zapdos quest, appended seconds after the vermilion phase
+  boundary, waited out the atomic rock-tunnel leg unserviced (the
+  §44-documented deferral) and the run was halted first; the
+  refusal was therefore re-checked in runF instead. An earlier
+  runB attempt at the same re-check hit an *environment* refusal
+  ("pokered checkout not found") — the driver ran as root without
+  `POKERED_DIR`, and quest validation parses tables from the
+  pokered checkout. Driver env fixed; not a product behaviour.
+
+**Diversion 1 — PewterCity from Route 3 (runA).** Injected at
+Route3 (11,6) mid-cascade — §44 goals #1/#2's exact staging.
+**Executed: 10 attempts, 25.0 s.** Attempts 1–9 each ended
+"stuck: battle interrupted walk" (§44's terminal failure, now
+just an attempt), attempt 10 completed: *"executor: complete;
+at PewterCity (18,31)"*. Storyline resumed and the cascade phase
+crossed its boundary (OK, wall 236.2 s vs soak 256.1 s — with two
+diversions inside it).
+
+**Diversion 2 — Route3 from MtMoonB2F (runA).** Injected at
+MtMoonB2F (32,14) — §44 goal #3's staging. **Executed: 3
+attempts, 6.0 s** (2× stuck, then complete), arrived Route3
+(57,4); the storyline was back inside Mt. Moon within seconds.
+
+**Diversion 3 — PalletTown (runF).** §44 goal #4's target. The
+at-the-gate staging was abandoned (the polling race above made
+gate-watching drivers unreliable), so the goal was injected at
+the cascade boundary and serviced from Route3 (14,5); the journey
+itself traversed Viridian Forest southbound through the gate
+map. **Executed: 2 attempts, 3.0 s.** Attempt 1 stuck on a battle
+at its start tile; attempt 2's single run walked the whole
+southbound journey uninterrupted (beaten ground: Route 3's
+trainers were already defeated) and the executor itself reported
+arrival via its already-at-destination verdict, confirmed in RAM
+at PalletTown (5,6). The storyline's next round independently
+placed the agent at Route1 (14,8) one second later, re-walking
+north; cascade crossed its boundary (OK, wall 258.6 s, including
+several Misty blackout-and-respawn cycles). Honest weighting:
+this completion leaned on one uninterrupted run — the retry
+loop's grinding is what diversions 1–2 prove (13 attempts through
+repeated interruptions); diversion 3 proves the arrival-verdict
+path and the resume.
+
+**Attempts vs bound:** 10, 3, and 2 of 30. No goal came near the
+cap; the no-progress rule never fired live (every attempt moved
+or completed) — it is covered by unit tests instead.
+
+### 45.4 Regression record
+
+- **Refusals still refuse.** CinnabarIsland (runA, serviced at the
+  vermilion boundary): rejected — *"no route to CinnabarIsland
+  without: fly, surf"*, §44's reason verbatim. catch_static
+  zapdos (runF, serviced during the vermilion phase): rejected —
+  *"ZAPDOS stands on PowerPlant; the player is on VermilionGym
+  (catch_static does not travel between maps)"* (player location
+  differs from §44's ViridianForest only because the run had
+  advanced further).
+- **Opening phases in the soak timing class** (soak: intro 3.6 s,
+  starter 3.5 s, boulder 88.7 s; §44: 3.8 / 3.6 / 89.7): runA
+  3.7 / 3.4 / 107.5; runF 3.5 / 3.5 / 89.1. Cascade walls above.
+  The storyline behaves as before.
+- **Unit tests** (`ExecuteGoalRetryTests`, 7 new): success on a
+  later attempt (with per-attempt audit records and the forgive
+  cadence asserted); no-progress stops at exactly 3 attempts;
+  attempt cap respected; mid-retry validator refusal stops after
+  the attempt that invalidated the goal (attempt 2 never runs);
+  `blocked` is terminal; already-satisfied goals execute zero
+  attempts; a pending stop aborts between attempts. **Suite
+  330/330** (323 + 7).
+
+### 45.5 Residual gaps
+
+- Quest-shaped steering remains untested live beyond refusals
+  (unchanged from §44 — the plausible next probe).
+- The no-progress fingerprint is tile identity, not net approach
+  (§45.2) — an oscillating goal spends its full budget.
+- Supervisor (LLM) proposals ride the same `execute_goal` path
+  and inherit the fix, but no live supervisor run was repeated
+  here.
+- The viewer `read_state` warp-settle race (§45.3) is documented,
+  not fixed.
