@@ -6066,3 +6066,140 @@ position).
 **Suite: 347/347** (unchanged - this section adds no code).
 Canonical probe178 hash re-verified after all exercise
 runs.
+
+## 49. The recorded full run (probe189, 2026-12-01): the campaign, filmed
+
+Vlad's call (2026-12-01, reversing his earlier decline):
+record the full run and export it to video for YouTube -
+"it's fine if it's the super FPS frame rate". A first
+coordinator died ~5 minutes into the job leaving unverified
+work in the tree (a PhaseRecorder in play_full_game.py, an
+assemble_recording.py, tests); a recovery dispatch audited
+it before anything ran on it.
+
+### 49.1 The recorder, audited and kept as designed
+
+`--record DIR` on play_full_game.py: the emulator frame
+hook (every 16 frames, shared with the S44 directive hook)
+keeps 1-in-N frames (default N=64) of each phase ATTEMPT,
+piped raw to a per-attempt ffmpeg; the Runner opens a
+segment at attempt start and closes it with the verdict -
+a winning attempt's segment is renamed into place, a
+failed attempt's is deleted but logged in
+`DIR/frames.jsonl` (won=false, segment=null), so the film
+is by construction the winning segment of every phase in
+storyline order and the failures survive as an honest
+ledger. `assemble_recording.py` refuses to assemble
+unless every phase has exactly one filmed win, stream-
+copies the 34 segments, verifies duration against the
+frame log (re-encode fallback), and writes YouTube
+chapters from kept-frame counts. Audit: read in full;
+10/10 recorder tests; suite 357/357 (347 + 10); live
+smoke (boot -> boulder, scratch dirs) produced segments
+at exactly 800x720 / 60 fps with frame counts matching
+the log to the frame, advancing pictures, real content.
+
+One measured characteristic, disclosed rather than fixed:
+capture rides the frame hook, and `PyBoyEmulator._step`
+ticks the core directly, so during step-driven walking
+the hook fires only when tick-driven code runs. Kept
+density vs the 1-in-64 ideal: intro 0.97, starter 0.81,
+boulder 0.50, run-wide 0.698. Chapters are computed from
+kept frames, so timestamps are exact regardless; the
+only cost is that walking stretches are sampled more
+thinly than battles. Rewriting the proven step driver on
+the eve of a 3.5-hour run to fix a cosmetic density
+variation was judged the worse trade.
+
+### 49.2 The campaign
+
+Fresh boot, supervisor off, the S42/S43 programme as
+baked in (TM11 BubbleBeam, 52/38 Silph gates, S28 learn
+plans), clean staged ROM (md5 3d45c1ee..., no .ram
+sibling per S48). Four processes: the launch and three
+--resume relaunches. Two were platform process kills
+(the S43 pattern): mid-Celadon at ~03:29 UTC and
+mid-Fuchsia at ~05:25; each cost only the in-flight
+attempt (~330 s / ~110 s, never logged as attempts -
+the recorder's segment died with its process; the
+orphaned .part.mp4 was removed and the resume re-used
+the sequence number, by design). One was the runner's
+own stop at the Rocket Hideout (below). The fourth
+ran phases 14-34 with a single mid-stop at the Elite
+Four (below).
+
+**The Hideout stop, diagnosed.** Hideout failed 3
+attempts in one process, each faster than the last
+(227.2 / 57.6 / 20.6 s, verify: Silph Scope x0). The
+phase driver logs nothing internally, so the failure
+was reproduced offline from 07-celadon.state in a
+fresh process with run_real's helpers traced: it won
+end-to-end (rocket_hideout 136.6 s, beat_giovanni_hq
+160.4 s, Scope x1, healed). Root cause is process
+state, not the phase or the checkpoint: an in-process
+phase retry reloads the checkpoint into the SAME
+executor, whose EpisodicMemory keeps attempt 1's
+learned blocked edges (load_state rebuilds the
+executor only when the emulator is fresh; S45's
+memory.forgive lives in the directive-goal path, not
+phase retries). Attempt 1's deep failure - the trace
+shows the B4F arrow-pocket 'stuck' wanderings it
+recovered from in the diag - poisoned the graph its
+retries then navigated by. Fresh-process resume won
+hideout first try (308.4 s). The same signature
+(shrinking attempts) is worth recognising anywhere
+in-process retries degrade.
+
+Also on the ledger: tower (1 failure, 395.4 s),
+mansion-blaine (1 failure, 3.9 s - an instant early
+gate), league-assemble (1 failure, 64.0 s) - all won
+on the in-process retry.
+
+**The Elite Four: five attempts.** Blackouts at
+725.8 / 475.9 / 328.4 s (process 3), a resume, then
+559.1 s and the win at 648.1 s - one attempt more
+than S43's four, the same shape: deep runs (the
+winner's party screen mid-Champion-fight shows
+Lapras 53 and Blastoise 67 fainted, Snorlax 49
+standing at 65/238) before the one that holds.
+Final state (RAM-verified by the phase verify):
+Pallet Town (5,6), 8 badges, money 108,701 (S43's
+run: 107,943); final party Blastoise 67 / Lapras 53 /
+Snorlax 49 / Arcanine 52 / Oddish 18 / Voltorb 16.
+
+### 49.3 The numbers
+
+Winning-attempt walls sum to **9,531.3 s ~ 2 h 39 min**
+of emulator wall - faster than S43's 12,647 s, the
+difference concentrated in silph (3,278.3 s for grind
++ building in ONE attempt, vs S43's ~5,304 s across a
+rehearsal salvage) and dratini (83.5 s vs 715.9 s of
+fishing luck), against slower sabrina (429.1 vs 93.8)
+and tower (223.9 + a 395.4 s failure). Failed attempts
+add 2,857.9 s logged (plus the ~440 s of killed
+partials): true machine cost ~3 h 28 min across four
+processes, 03:05-06:57 UTC. Per-phase winning walls
+and kept frames are in probe189/recording/frames.jsonl;
+the chapter table in the description file is computed
+from them.
+
+**The film:** 224,265 kept frames from 20,557,550
+emulated frames (~95.6 h of Game Boy time at 59.73 fps)
+-> **1:02:17 at 60 fps**, 800x720 (160x144 x5,
+nearest-neighbour), H.264, silent, 991,743,639 bytes.
+Effective time-lapse ~92x. Assembled by stream copy;
+the assembler's duration check passed, and frames were
+spot-verified at six timestamps (boot, hideout,
+sabrina, the Champion-fight party screen, and the
+final Pallet Town frame in front of Red's house).
+
+Deliverables in ~/workspace/pokemon-play/probe189/:
+pokemon-red-full-run.mp4, pokemon-red-full-run
+.chapters.txt, pokemon-red-full-run.description.txt
+(title suggestion, honest blurb, chapters, production
+notes naming the 10 excluded failed attempts and the
+two process kills). Canonical probe178 untouched
+(sha256 b21f983c... re-verified after the run).
+
+**Suite: 357/357.** The recorder, assembler and their
+tests are committed with this section.

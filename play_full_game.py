@@ -47,6 +47,15 @@ checkpoint onto the post-diversion state (run/checkpoints/
 NN-phase-diverted.state, logged and audited), so a failed first
 attempt can no longer rewind the diversion by restoring the
 pre-diversion checkpoint (probe185's rewind, docs S46.4).
+
+--record DIR captures the run to video in-process (docs S49):
+the emulator frame hook keeps 1-in-N frames (default N=64) of
+each phase ATTEMPT, piped to ffmpeg as that attempt's segment;
+only the winning attempt's segment survives, so the assembled
+video is the winning segment of every phase in storyline order
+(failed attempts are logged in DIR/frames.jsonl, never filmed
+into the final cut). assemble_recording.py concatenates the
+winning segments into one MP4 plus a chapters file.
 """
 
 from __future__ import annotations
@@ -59,6 +68,7 @@ os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 import argparse
 import io
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -140,6 +150,9 @@ class Ctx:
         # boundary service and re-bases the phase's retry
         # checkpoint when it grew (docs S47).
         self.diversions: list[dict] = []
+        # Phase video recorder (--record, docs S49); None until
+        # main wires one in. The frame hook feeds it.
+        self.recorder = None
         # Live redirect channel (directives.py); None until enabled.
         self.channel = None
         self.directives_path: Optional[Path] = None
@@ -166,7 +179,16 @@ class Ctx:
         self.ex = Executor(self.emu, self.world, planner, self.memory,
                            battle_policy=SmartFightPolicy())
         if self.emu is not None:
-            self.emu.frame_hook = self._directive_frame_hook
+            self.emu.frame_hook = self._frame_hook
+
+    def _frame_hook(self) -> None:
+        """The emulator's frame hook (every 16 frames): directive
+        stop/pause enforcement first (it may raise DirectiveStop),
+        then the phase recorder's capture, when one is wired in."""
+        self._directive_frame_hook()
+        rec = self.recorder
+        if rec is not None:
+            rec.capture(self)
 
     def boot_fresh(self) -> None:
         self.emu = PyBoyEmulator(self.rom)
@@ -1388,6 +1410,202 @@ def build_phases() -> list:
     ]
 
 
+# --------------------------------------------------- phase recorder
+
+class PhaseRecorder:
+    """In-process video capture, one segment per phase ATTEMPT
+    (docs S49). The Runner opens a segment when an attempt starts
+    and closes it with the attempt's verdict: a winning attempt's
+    segment is kept, a failed/aborted attempt's is deleted - so
+    the segments on disk are exactly the winning run of the game,
+    in storyline order, and assemble_recording.py only has to
+    concatenate them. Failed attempts still land in frames.jsonl
+    (won=false, segment=null): the assembly's honesty record.
+
+    Capture rides the emulator's frame hook (Ctx._frame_hook,
+    invoked every 16 emulator frames): when the emulator's frame
+    counter passes the next due frame, the current screen is
+    written to the segment's ffmpeg as one output frame. Kept
+    frames are therefore 1-in-`every` emulator frames (default
+    64), encoded at `fps` (60) - a uniform ~64x time-lapse, no
+    per-segment speed tricks. The Game Boy screen is 160x144 by
+    hardware; segments upscale it x`scale` with nearest-neighbour
+    so the pixels stay square.
+
+    Frames are counted from pb.frame_count, not hook calls: some
+    drivers tick the PyBoy core directly (PyBoyEmulator._step),
+    so hook cadence alone would undercount. The due-frame check
+    self-corrects on the next hook call - kept spacing is
+    `every` frames plus at most one inter-hook gap.
+
+    Multi-process runs (the runner's stop/resume protocol) share
+    one record dir: the segment sequence continues from the
+    frames.jsonl already on disk, and a later process re-filming
+    a phase simply appends its own attempts; assembly picks the
+    won record per phase."""
+
+    WIDTH, HEIGHT = 160, 144        # Game Boy screen, hardware-fixed
+
+    def __init__(self, record_dir, every: int = 64, fps: int = 60,
+                 scale: int = 5, crf: int = 18, encoder=None):
+        self.dir = Path(record_dir)
+        self.seg_dir = self.dir / "segments"
+        self.seg_dir.mkdir(parents=True, exist_ok=True)
+        self.log_path = self.dir / "frames.jsonl"
+        self.every = every
+        self.fps = fps
+        self.scale = scale
+        self.crf = crf
+        # Test seam: callable(part_path) -> proc with .stdin,
+        # .wait(), .returncode. None = the real ffmpeg pipe.
+        self._encoder = encoder
+        self._seq = self._count_records()
+        self._cur: Optional[dict] = None
+        meta = self.dir / "recording.json"
+        if not meta.exists():
+            meta.write_text(json.dumps({
+                "every": every, "fps": fps, "scale": scale,
+                "crf": crf,
+                "frame_size": [self.WIDTH * scale,
+                               self.HEIGHT * scale],
+                "native_size": [self.WIDTH, self.HEIGHT],
+            }, indent=1) + "\n", encoding="utf-8")
+
+    def _count_records(self) -> int:
+        try:
+            with open(self.log_path, encoding="utf-8") as fh:
+                return sum(1 for line in fh if line.strip())
+        except FileNotFoundError:
+            return 0
+
+    # -- segment lifecycle (called by the Runner) -------------------
+    def begin(self, ctx, index: int, name: str, attempt: int) -> None:
+        if self._cur is not None:
+            # A begin without an end means the previous attempt's
+            # close was lost (should not happen via the Runner);
+            # close it as failed rather than leaking the encoder.
+            self.end(ctx, False, "superseded by a later begin")
+        seq = self._seq
+        self._seq += 1
+        fname = (f"seg-{seq:03d}-{index + 1:02d}-{name}"
+                 f"-a{attempt}.part.mp4")
+        part = self.seg_dir / fname
+        proc = self._spawn(part)
+        fc = ctx.emu.pb.frame_count if ctx.emu is not None else 0
+        self._cur = {
+            "seq": seq, "phase_index": index, "phase": name,
+            "attempt": attempt, "part": part, "proc": proc,
+            "kept": 0, "first_fc": fc, "last_fc": fc,
+            "next_due": None, "t0": time.time(), "error": "",
+        }
+        ctx.note(f"RECORD begin phase {index + 1} {name} "
+                 f"attempt {attempt + 1} -> segments/{fname} "
+                 f"(keep 1-in-{self.every} frames @ {self.fps} fps)")
+
+    def capture(self, ctx) -> None:
+        """Frame-hook feed: keep the current screen when the
+        emulator's frame counter reaches the next due frame."""
+        cur = self._cur
+        if cur is None or ctx.emu is None or cur["error"]:
+            return
+        fc = ctx.emu.pb.frame_count
+        if cur["next_due"] is not None and fc < cur["next_due"]:
+            return
+        try:
+            frame = ctx.emu.pb.screen.image.convert("RGB")
+            if frame.size != (self.WIDTH, self.HEIGHT):
+                frame = frame.resize((self.WIDTH, self.HEIGHT))
+            cur["proc"].stdin.write(frame.tobytes())
+        except Exception as exc:
+            # A dead encoder must not kill the run (the game is
+            # the deliverable's other half), but it must be loud:
+            # this segment will close as failed at end().
+            cur["error"] = f"encoder write failed: {exc!r}"
+            ctx.note(f"RECORD ERROR phase {cur['phase']}: "
+                     f"{cur['error']}; segment will be discarded")
+            return
+        cur["kept"] += 1
+        cur["last_fc"] = fc
+        cur["next_due"] = fc + self.every
+
+    def end(self, ctx, won: bool, note: str = "") -> None:
+        cur = self._cur
+        if cur is None:
+            return
+        self._cur = None
+        rc = None
+        try:
+            cur["proc"].stdin.close()
+        except Exception:
+            pass
+        try:
+            rc = cur["proc"].wait(timeout=120)
+        except Exception as exc:
+            note = (note + f"; encoder wait failed: {exc!r}").strip("; ")
+        segment = None
+        if won and not cur["error"] and rc == 0 and cur["kept"] > 0:
+            final = cur["part"].with_name(
+                cur["part"].name.replace(".part.mp4", ".mp4"))
+            cur["part"].rename(final)
+            segment = final.name
+        else:
+            try:
+                cur["part"].unlink()
+            except FileNotFoundError:
+                pass
+            if won:
+                why = cur["error"] or f"encoder rc={rc}"
+                note = (note + f"; WON attempt's segment lost: "
+                        f"{why}").strip("; ")
+        record = {
+            "seq": cur["seq"],
+            "phase_index": cur["phase_index"],
+            "phase_no": cur["phase_index"] + 1,
+            "phase": cur["phase"],
+            "attempt": cur["attempt"],
+            # The attempt's verdict, independent of the segment:
+            # a won attempt whose segment was lost to an encoder
+            # error reads won=true, segment=null, and assembly
+            # fails loudly on the missing footage.
+            "won": bool(won),
+            "kept_frames": cur["kept"],
+            "emu_frames": cur["last_fc"] - cur["first_fc"],
+            "wall_s": round(time.time() - cur["t0"], 1),
+            "segment": segment,
+            "note": note,
+            "ts": datetime.now(timezone.utc).isoformat(),
+        }
+        with open(self.log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+        ctx.note(f"RECORD end phase {record['phase_no']} "
+                 f"{cur['phase']} attempt {cur['attempt'] + 1}: "
+                 f"won={record['won']} kept={record['kept_frames']} frames "
+                 f"({cur['last_fc'] - cur['first_fc']} emu frames, "
+                 f"{record['wall_s']}s wall) segment={segment}")
+
+    def abort(self, ctx) -> None:
+        """Close the open segment as lost (a directive stop or a
+        hard interruption ended the attempt mid-flight)."""
+        self.end(ctx, False, "aborted mid-attempt")
+
+    # -- encoding ---------------------------------------------------
+    def _spawn(self, part_path: Path):
+        if self._encoder is not None:
+            return self._encoder(part_path)
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{self.WIDTH}x{self.HEIGHT}",
+            "-r", str(self.fps), "-i", "-",
+            "-vf", (f"scale={self.WIDTH * self.scale}:"
+                    f"{self.HEIGHT * self.scale}:flags=neighbor"),
+            "-c:v", "libx264", "-preset", "veryfast",
+            "-crf", str(self.crf), "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart", str(part_path),
+        ]
+        return subprocess.Popen(cmd, stdin=subprocess.PIPE)
+
+
 # ---------------------------------------------------------- runner
 
 class Runner:
@@ -1405,7 +1623,7 @@ class Runner:
     erased the diversion (probe185's rewind, docs S46.4)."""
 
     def __init__(self, ctx, phases, out_dir, max_retries: int = 2,
-                 start_index: int = 0, provider=None):
+                 start_index: int = 0, provider=None, recorder=None):
         self.ctx = ctx
         self.phases = phases
         self.out_dir = Path(out_dir)
@@ -1415,6 +1633,9 @@ class Runner:
         self.start_index = start_index
         self.last_good: Optional[Path] = None
         self.provider = provider
+        # Optional PhaseRecorder (--record, docs S49): opened and
+        # closed around every attempt in _run_one; None = no film.
+        self.recorder = recorder
         # Set when the halt was a directive stop (a clean, requested
         # halt with a saved state), not a phase failure.
         self.stopped_by_directive = False
@@ -1602,10 +1823,15 @@ class Runner:
                     self.ctx.load_state(self.last_good)
                 else:
                     self.ctx.reboot()
+            rec = self.recorder
+            if rec is not None:
+                rec.begin(self.ctx, i, ph.name, attempt)
             res = None
             try:
                 res = ph.run(self.ctx)
             except DirectiveStop:
+                if rec is not None:
+                    rec.abort(self.ctx)
                 raise
             except Exception as exc:
                 self.ctx.note(f"PHASE {ph.name}: raised {exc!r}")
@@ -1616,6 +1842,8 @@ class Runner:
                     okv, ev = ph.verify(self.ctx)
                 except Exception as exc:
                     okv, ev = False, f"verify raised {exc!r}"
+            if rec is not None:
+                rec.end(self.ctx, res is not False and okv)
             if res is not False and okv:
                 path = self.checkpoint_path(i)
                 self.ctx.save_state(path)
@@ -1765,6 +1993,16 @@ def main(argv=None) -> int:
     ap.add_argument("--web-manual", action="store_true",
                     help="with --web: wait for the page's Start "
                          "button before running")
+    ap.add_argument("--record", metavar="DIR",
+                    help="capture the run to video in DIR: one "
+                         "segment per phase attempt, only the "
+                         "winning attempt kept (docs S49); "
+                         "assemble with assemble_recording.py")
+    ap.add_argument("--record-every", type=int, default=64,
+                    metavar="N",
+                    help="with --record: keep 1-in-N emulator "
+                         "frames (default 64, a ~64x time-lapse "
+                         "at 60 fps playback)")
     args = ap.parse_args(argv)
 
     phases = build_phases()
@@ -1787,9 +2025,17 @@ def main(argv=None) -> int:
         start_index = names.index(args.from_phase)
 
     ctx = Ctx(rom, args.out, supervisor=args.supervisor)
+    recorder = None
+    if args.record:
+        recorder = PhaseRecorder(args.record,
+                                 every=args.record_every)
+        ctx.recorder = recorder
+        ctx.note(f"RECORD capturing to {args.record} "
+                 f"(keep 1-in-{args.record_every} frames @ "
+                 f"{recorder.fps} fps; winning attempts only)")
     runner = Runner(ctx, phases, args.out,
                     max_retries=args.max_retries,
-                    start_index=start_index)
+                    start_index=start_index, recorder=recorder)
 
     # The live redirect channel. An explicit --directives FILE wins;
     # with --web alone, the channel defaults to a file inside --out
