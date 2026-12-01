@@ -5973,3 +5973,96 @@ fresh channel over the same files — the resume case).
 - The S45 `/state.json` polling hazard is untouched and
   still in force: every probe186 run was driven by
   file-watching only.
+
+## 48. The steering skill file (probe187/188, 2026-12-01): the channel, packaged for any agent
+
+Vlad's observation after SS44-47: the steering now happens
+via an API such that any agent given a skill file could hit
+the API and influence the game. This section's deliverable
+is that file: `docs/steering-skill.md`, a self-contained
+document - launch, observation, exact directive/control
+shapes, the 15-quest catalogue, verdict/audit formats,
+service-point semantics, SS44-47's lessons, and the fences
+(localhost-only, no auth; propose-and-verify; no raw-input
+backdoor) - with every claim verified against the code, not
+the docs prose. README's redirect section points at it; a
+pointer also lives in Max's custom-skills
+(`pokemon_steering/SKILL.md`) naming the repo file canonical,
+so a fresh clone carries the capability with it.
+
+### 48.1 The exercise, round 1 (probe187): the document was fine; the boot wasn't
+
+A fresh-eyes agent, given ONLY the skill file, failed to
+steer anything: every fresh boot died in phase 1 within
+~10 s - `player naming did not confirm (expected Oak's
+'So your name is...' line)` - on three launches. Its
+friction log (9 items) is the round's real yield; the
+failure itself root-caused separately:
+
+- **The stale battery save.** A/B-proven both directions
+  on the pristine 684e87b tree: with
+  `~/workspace/pokemon-play/pokered.gbc.ram` (a leftover
+  32 KB SRAM image, mtime 2026-11-23) beside the ROM, a
+  fresh boot fails intro deterministically, 0 checkpoints;
+  with a ROM copy that has no `.ram` sibling, intro /
+  starter / boulder complete (Boulder badge, cascade
+  rounds under way at the 150 s cut). PyBoy loads
+  `<rom>.ram` as cartridge SRAM, and a leftover save
+  changes the boot flow under the intro driver's feet.
+  (Why the SS44/45 fresh boots passed is consistent:
+  their staging ROM copies carried no stale sibling.)
+  Not a code bug and not the S47 work-in-progress (the
+  shared tree's uncommitted edits were the first suspect,
+  exonerated by the pristine-clone repro) - an environment
+  prerequisite the document now states in S1: fresh boots
+  need a ROM copy with no `.ram` beside it; `--state` /
+  `--resume` lineages are unaffected.
+- **Document fixes from the friction log:** environment
+  prerequisites (PyBoy 2.9.0; retail Red md5
+  `3d45c1ee9abd5738df46d2bdda8b57dc`; the `.ram` rule);
+  healthy-boot markers (01-intro.state within seconds) vs
+  the ~10 s death signature; run-dir files are created
+  lazily (an absent audit before the first directive is
+  normal); `--resume` is meaningless before the first
+  checkpoint; `RUN STOPPED` (phase failure) vs
+  `RUN HALTED by directive stop` (yours, with
+  stopped.state) contrasted; `kill %1` replaced by
+  PID-by-command-line (bracket-pattern pgrep), with a
+  shared-machine co-tenancy fence (probe186's concurrent
+  runE was observed and left alone); POSTing to a
+  finished-but-serving run queues into a dead channel -
+  check the run is alive first, and a pending line would
+  be consumed by a future `--resume` of that directory.
+
+### 48.2 The exercise, round 2 (probe188): document-alone, end to end
+
+Re-run from the pristine tree under the fixed document
+(clean ROM copy in the scratch dir, file-watching only):
+intro OK in 5.9 s; the PewterCity goal injected mid-boulder
+executed (3 attempts - two battle-interrupted - arriving
+PewterCity (18,31), the S45 tile); a heal sent ~20 s AFTER
+the goal completed was serviced once the storyline had
+carried the player back into Viridian Forest and refused
+verbatim (`cannot reach a Pokecenter from ViridianForest
+(no local center, no Fly carrier)`) - a correct refusal
+that exposed a staging flaw in the worked example, fixed
+as the **batching rule** (skill S3.5/S6): directives that
+arrive during a service pass are handled by that same
+pass in file order, so a directive that depends on a
+diversion's end position must ride in the same batch.
+Re-sent batched (goal + heal back-to-back): goal executed
+(7 attempts), heal executed 2 s later in the same service
+(`party healed at PewterPokecenter`). Clean stop via
+`{"action": "stop"}`: `RUN HALTED`, stopped.state saved
+with resume instructions; the leftover viewer was killed
+by PID; the concurrent probe186 process was verified
+untouched. The S47 durability section of the skill was
+written after 6027c69 landed, from S47's code and audit
+shapes, including its two stated limits (mid-phase
+services do not re-base; durability does not promise the
+next phase's entry gate will accept the diversion's end
+position).
+
+**Suite: 347/347** (unchanged - this section adds no code).
+Canonical probe178 hash re-verified after all exercise
+runs.

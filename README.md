@@ -130,6 +130,12 @@ why.)
 
 ### Redirecting a live run
 
+> **Steering as an agent?** `docs/steering-skill.md` is the
+> self-contained skill file for this channel: launch, observation
+> (including the `/state.json` polling hazard), exact directive
+> shapes, verdicts, semantics and fences — everything an outside
+> agent needs to steer a run safely, verified against the code.
+
 `--directives FILE` opens a channel through which anything outside
 the process — Hermes, another LLM, a script, or you — can interrupt
 and redirect a run in progress. The channel is an append-only JSON
