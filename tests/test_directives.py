@@ -498,6 +498,181 @@ class ExecuteGoalRetryTests(unittest.TestCase):
         self.assertIn("stop directive is pending", detail)
 
 
+class DiversionRecordTests(unittest.TestCase):
+    """Ctx records COMPLETED diversions only (docs S47): a
+    goal's success and a quest's "executed" land in
+    ctx.diversions; refusals and failures never do - their
+    state is not a timeline a retry may be based on."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.w = default_world()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _ctx(self, emu, ex):
+        ctx = fg.Ctx("unused.gbc", self.tmp.name)
+        ctx.emu = emu
+        ctx.ex = ex
+        ctx.memory = EpisodicMemory()
+        return ctx
+
+    def test_goal_success_records_a_diversion(self):
+        w = self.w
+        emu = ScriptedEmu(ScriptedState(w, "ViridianCity", (4, 4)))
+        ctx = self._ctx(emu, ScriptedExecutor(emu, []))
+        from agent.goals import Goal
+        ok, _ = ctx.execute_goal(Goal("goto", w.map_id("ViridianCity")))
+        self.assertTrue(ok)
+        self.assertEqual(len(ctx.diversions), 1)
+        self.assertEqual(ctx.diversions[0]["kind"], "goal")
+
+    def test_goal_failure_records_nothing(self):
+        w = self.w
+        emu = ScriptedEmu(ScriptedState(w, "PalletTown", (5, 6)))
+        ex = ScriptedExecutor(emu, [_stuck() for _ in range(10)])
+        ctx = self._ctx(emu, ex)
+        from agent.goals import Goal
+        ok, _ = ctx.execute_goal(Goal("goto", w.map_id("ViridianCity")))
+        self.assertFalse(ok)
+        self.assertEqual(ctx.diversions, [])
+
+    def test_quest_outcomes_record_only_executed(self):
+        import quests as quest_lib
+        ctx = self._ctx(None, None)
+        seen = []
+        original = quest_lib.run_quest
+        try:
+            for outcome, want in (("ok", "executed"),
+                                  ("refused", "rejected"),
+                                  ("failed", "failed")):
+                quest_lib.run_quest = lambda *a, _o=outcome, **k: \
+                    SimpleNamespace(outcome=_o, detail=f"d-{_o}")
+                got, _ = ctx.execute_quest("heal", {})
+                seen.append(got)
+                self.assertEqual(got, want)
+        finally:
+            quest_lib.run_quest = original
+        self.assertEqual(seen, ["executed", "rejected", "failed"])
+        self.assertEqual(len(ctx.diversions), 1)
+        self.assertEqual(ctx.diversions[0]["kind"], "quest")
+        self.assertEqual(ctx.diversions[0]["summary"], "heal")
+
+
+class RebaseChannelIntegrationTests(unittest.TestCase):
+    """Runner + real DirectiveChannel (docs S47): a goal
+    serviced at a boundary re-bases the next phase's retry,
+    and neither the in-process retry nor a fresh channel over
+    the same files (a resume from the re-based checkpoint)
+    ever re-services it - the persisted offset is the only
+    channel state the re-based timeline needs."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.w = default_world()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.out = Path(self.tmp.name)
+        self.chan_path = self.out / "directives.jsonl"
+        self.offset_path = self.out / "directives.offset"
+
+    def _host(self, diversions, executed):
+        host = FakeHost(self.w)
+
+        def execute_goal(goal):
+            executed.append(goal)
+            diversions.append({"kind": "goal",
+                               "summary": goal.key(),
+                               "detail": "fake complete"})
+            return True, "fake complete"
+
+        host.execute_goal = execute_goal
+        return host
+
+    def test_rebased_retry_never_re_services(self):
+        diversions, executed = [], []
+        host = self._host(diversions, executed)
+        channel = dv.DirectiveChannel(
+            self.chan_path, self.offset_path, host=host,
+            audit_path=self.out / "audit.jsonl", poll_interval=0.02)
+
+        class Ctx:
+            def __init__(self):
+                self.notes = []
+                self.loads = []
+                self.rebases = []
+                self.diversions = diversions
+
+            def note(self, msg):
+                self.notes.append(msg)
+
+            def state(self):
+                return SimpleNamespace(badges=set(), money=0,
+                                       in_battle=False,
+                                       in_dialog=False)
+
+            def save_state(self, path):
+                Path(path).write_bytes(b"s")
+
+            def load_state(self, path):
+                self.loads.append(str(path))
+
+            def reboot(self):
+                pass
+
+            def service_directives(self):
+                return channel.service()
+
+            def audit_diversion_rebase(self, **kw):
+                self.rebases.append(kw)
+
+        ctx = Ctx()
+
+        def phase_one(c):
+            # an external writer lands the goal mid-phase; it
+            # is serviced at the NEXT boundary
+            dv.append_directive(
+                self.chan_path,
+                {"goal": {"target_map_name": "ViridianCity"}})
+            return True
+
+        calls = {"n": 0}
+
+        def phase_two(c):
+            calls["n"] += 1
+            return calls["n"] >= 2  # fail once, then pass
+
+        phases = [fg.Phase("one", "one", phase_one,
+                           lambda c: (True, "")),
+                  fg.Phase("two", "two", phase_two,
+                           lambda c: (True, ""))]
+        r = fg.Runner(ctx, phases, self.out, max_retries=2)
+        self.assertTrue(r.run())
+        self.assertEqual(len(executed), 1)
+        self.assertEqual(len(ctx.rebases), 1)
+        self.assertTrue(ctx.rebases[0]["adopted"])
+        # the retry loaded the post-diversion checkpoint
+        self.assertEqual(len(ctx.loads), 1)
+        self.assertTrue(ctx.loads[0].endswith(
+            "01-one-diverted.state"))
+        # a further service in this process: nothing replays
+        self.assertEqual(channel.service(), "ok")
+        self.assertEqual(len(executed), 1)
+        # a fresh channel over the same files (the resume
+        # case): the persisted offset still covers the goal
+        executed2 = []
+        host2 = self._host([], executed2)
+        channel2 = dv.DirectiveChannel(
+            self.chan_path, self.offset_path, host=host2,
+            poll_interval=0.02)
+        self.assertEqual(channel2.service(), "ok")
+        self.assertEqual(executed2, [])
+
+
 class SimExecutionTests(unittest.TestCase):
     """The full path on the sim seam: parse -> validate -> the
     executor's own loop walks the goal (Pallet -> Viridian)."""

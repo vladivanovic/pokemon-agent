@@ -5825,3 +5825,151 @@ fails safe and says so.)
   a diversion followed by a first-attempt phase completion
   from the diversion's own end position is demonstrated for
   travel (runA) and for goals (§45), not yet for heal/catch.
+
+## 47. The diversion-durability fix: boundary re-basing (probe186)
+
+Section 46.4's rewind, fixed as sketched there and proven
+live in probe186 (throwaway lineages; canonical untouched).
+The rule in one line: **a diversion that COMPLETES at a
+phase boundary re-bases that phase's retry checkpoint onto
+the post-diversion state; anything else changes nothing.**
+
+### 47.1 The mechanism
+
+Three small pieces, all in `play_full_game.py`:
+
+1. **Completion recording** (`Ctx.diversions`). The two
+   channel entry points are the only places a diversion can
+   complete, and each now records it: `execute_goal`
+   (a wrapper over the S45 retry loop) appends
+   `{"kind": "goal", "summary": goal.key(), "detail": ...}`
+   on success, and `execute_quest` appends the same shape
+   when its outcome is `"executed"`. Refusals and failures
+   record NOTHING — a refused diversion never moved the
+   player, and a failed one's partial state is not a
+   sanctioned timeline.
+2. **The boundary window** (`Runner.run`). Before each
+   boundary service the runner snapshots
+   `len(ctx.diversions)`; after the service, growth in that
+   window — and only that window — triggers
+   `_rebase_after_diversion`. Diversions completed
+   mid-phase (opening / Vermilion round services) are
+   deliberately outside the window: they are already inside
+   the running phase's own timeline, and the phase's
+   success checkpoint carries them (S46.6's mid-phase
+   exposure stays an open question; see 47.4).
+3. **Adoption, gated** (`Runner._rebase_after_diversion`).
+   The live state must read sane — not `in_battle`, not
+   `in_dialog` — and the checkpoint save must succeed
+   BEFORE `last_good` moves. The checkpoint is written to
+   `run/checkpoints/` named after the checkpoint it
+   supersedes (`13-dojo.state` -> `13-dojo-diverted.state`;
+   a diversion before any checkpoint exists gets
+   `00-<phase>-diverted.state`). Any gate failure logs
+   `DIVERSION RE-BASE skipped ... retry base unchanged`
+   and audits `adopted: false` with the reason — the
+   failure mode degrades to exactly the pre-fix behaviour,
+   never to a corrupt base. `discover_checkpoints` sorts a
+   `-diverted` file after its plain sibling within the
+   same phase index, so `--resume` (which takes the last
+   entry) lands on the post-diversion truth, matching the
+   in-process retry base.
+
+**Audit shape** (one row per boundary that completed a
+diversion, adopted or not):
+
+```json
+{"kind": "diversion-rebase", "source": "runner",
+ "phase": "fuchsia", "checkpoint": ".../start-diverted.state",
+ "superseded": ".../start.state",
+ "diversions": [{"kind": "quest", "summary": "catch_wild",
+                 "detail": "MANKEY caught on Route6 ..."}],
+ "adopted": true, "detail": ""}
+```
+
+plus a `DIVERSION RE-BASE before phase ...` line in
+progress.log naming the diversion(s), the new base and
+the superseded checkpoint.
+
+**Channel consistency needs no new machinery, by
+construction.** The only cross-timeline channel state is
+the consumption offset, and the directive source persists
+it at poll time — during the service, before the re-base
+is even considered. The audit file is append-only. So an
+in-process retry (which never re-services anyway) and a
+later `--resume` from the diverted checkpoint both
+inherit exactly-once for free; S44's hook-stop wart does
+not interact (a boundary stop halts via `stopped.state`,
+the live post-diversion save, before any re-base question
+arises). A unit test pins the resume case: a fresh
+channel over the same files services nothing twice.
+
+### 47.2 The proof (probe186)
+
+| run | staging | result |
+|---|---|---|
+| A | S46 runC replayed verbatim: ckpt13 at fuchsia, catch_wild mankey @ Route 6 pre-Start | catch EXECUTED (10 s); RE-BASE note + audit row; fuchsia attempts 1–3 all failed on the Saffron gate, **every retry loaded `start-diverted.state`**; offline inspection of that file: **Route 6, dex 18, MANKEY owned** (pre-diversion file: SaffronCity, dex 17) |
+| A2 | NEW process, `--state` = runA's `start-diverted.state`, goal SaffronCity pre-Start | goal EXECUTED (1 attempt, at SaffronCity (20,31)); a SECOND re-base fired (runA2's own `start-diverted.state`, superseding runA's — nesting works across processes); **fuchsia COMPLETED, wall 89.4 s**; `14-fuchsia.state`: FuchsiaPokecenter, **dex 18, MANKEY owned**, 6 badges |
+| B | goal variant: ckpt13 at fuchsia, goal VermilionCity | goal EXECUTED (4 attempts, 9 s, Saffron's south gate crossed); RE-BASE; retries loaded the diverted checkpoint; offline: **VermilionCity (18,4)** — the retry base is the goal's end position, not Saffron |
+| C | negative control — refusals: pidgey [owned] + CinnabarIsland goal + zapdos catch_static, one boundary | all three REJECTED with the S44/S46 details verbatim; **zero re-base rows, zero notes, no diverted file**; fuchsia completed undisturbed (141 s) |
+| D | negative control — failed diversion: ckpt30 at victory-road, catch_wild ditto @ Route 23 | quest FAILED in 2 s ("0 encounters", the S46 shape); **zero re-base artifacts**; victory-road then COMPLETED from the pre-diversion state inside the observation window |
+| E | fresh-boot regression | intro 5.5 s / starter 5.2 s / boulder 122.3 s / cascade 334.8 s (soak class: 3.6/3.5/88.7/258.8, slower only by shared CPU); PewterCity goal EXECUTED at a cascade round boundary (the S45 re-check), CinnabarIsland REJECTED; **no re-base** (mid-phase scope, as designed); clean stop halt |
+
+**Before/after, stated plainly.** In S46 the identical
+runC staging ended with the retry restoring the
+pre-diversion checkpoint and the halted save at dex 17 —
+the Mankey existed only in an audit row. In runA the
+retry base IS the post-diversion state (dex 18 in the
+checkpoint file itself), and in runA2 the phase then
+completed in that timeline with the catch still owned.
+
+**The one bend, stated plainly.** The brief's success
+clause asked for the phase to complete ON RETRY in the
+replayed scenario. It cannot, and the reason is the
+phase's own contract, not the fix: `fuchsia_road` opens
+with `_enter_saffron_pc`, which returns False unless the
+player is in Saffron or its PC, and a Route 6 catch ends
+on Route 6. No retry base — pre- or post-diversion —
+changes that; in S46 the same attempts failed identically
+(the rewind was only visible in WHAT the retry restored).
+What the fix guarantees, and runA proves, is that the
+retry resumes from post-diversion reality; completion in
+the re-based timeline is proven by runA2's two-step arc
+(diversion -> re-base -> travel goal -> re-base -> phase
+completes, catch intact). A single-process variant would
+need a phase whose entry gate the diversion's end
+position satisfies — heal-at-the-phase's-own-PC is the
+natural candidate when one is wanted.
+
+### 47.3 Tests
+
+Ten new unit tests (suite 337 -> **347, all green**):
+`DiversionRebaseTests` (completed -> re-base with the
+diverted file as the retry load; no-diversion run
+byte-identical to pre-fix behaviour; mid-battle state
+blocks adoption; failed save blocks adoption; a
+first-boundary diversion replaces the fresh-reboot retry;
+discovery prefers `-diverted` within an index),
+`DiversionRecordTests` (goal success records, goal
+failure doesn't, quest records only on `executed`), and
+`RebaseChannelIntegrationTests` (real channel + runner:
+the re-based retry never re-services, and neither does a
+fresh channel over the same files — the resume case).
+
+### 47.4 What did not change, and residual notes
+
+- Diversion-free runs are untouched: same checkpoints,
+  same loads, same notes (pinned by test and by runE).
+- Mid-phase services still do not re-base (S46.6's open
+  question, deliberately preserved): a mid-phase
+  completion rides on the phase's own success checkpoint,
+  and a phase that fails after one retries from its
+  pre-phase base. If that ever bites live, the same
+  window trick applies at round boundaries.
+- The sane gate is conservative: a spurious `in_dialog`
+  read at a boundary would skip a re-base (loudly, in log
+  and audit) rather than adopt a bad base. It did not
+  misfire in any probe186 run.
+- The S45 `/state.json` polling hazard is untouched and
+  still in force: every probe186 run was driven by
+  file-watching only.

@@ -40,6 +40,13 @@ the storyline, pause/resume/stop - and the runner services them at
 phase boundaries and between executor rounds. With --web, the
 channel defaults to run/directives.jsonl and the viewer page gets a
 redirect form (POST /directive is the same channel's second door).
+
+Diversion durability (docs S47): a goal/quest diversion that
+COMPLETES at a phase boundary re-bases that phase's retry
+checkpoint onto the post-diversion state (run/checkpoints/
+NN-phase-diverted.state, logged and audited), so a failed first
+attempt can no longer rewind the diversion by restoring the
+pre-diversion checkpoint (probe185's rewind, docs S46.4).
 """
 
 from __future__ import annotations
@@ -125,6 +132,14 @@ class Ctx:
         self.recent: list[str] = []
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.progress_path = self.out_dir / "progress.log"
+        # Completed diversions serviced through the channel, in
+        # service order: {"kind": "goal"|"quest", "summary": ...,
+        # "detail": ...}. execute_goal records on success,
+        # execute_quest on "executed" - refusals and failures
+        # never land here. The Runner diffs this list around each
+        # boundary service and re-bases the phase's retry
+        # checkpoint when it grew (docs S47).
+        self.diversions: list[dict] = []
         # Live redirect channel (directives.py); None until enabled.
         self.channel = None
         self.directives_path: Optional[Path] = None
@@ -198,15 +213,23 @@ class Ctx:
             return True
         return (state.x, state.y) == tuple(goal.target_xy)
 
+    def _append_audit(self, record) -> None:
+        """Append one JSON record to the directives audit.
+        No-op until the channel is enabled (audit_path set by
+        enable_directives)."""
+        if self.audit_path is None:
+            return
+        self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.audit_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+
     def _audit_attempt(self, goal, attempt, result, detail) -> None:
         """One line per execute_goal attempt in the directives
         audit, next to the channel's own per-directive record: a
         diverted goal's retry history stays exactly-once and
         inspectable (docs S45). No-op until the channel is enabled
         (audit_path set by enable_directives)."""
-        if self.audit_path is None:
-            return
-        record = {
+        self._append_audit({
             "kind": "directive-attempt",
             "t": time.time(),
             "ts": datetime.now(timezone.utc).isoformat(),
@@ -216,13 +239,53 @@ class Ctx:
             "attempt": attempt,
             "result": result,
             "detail": detail,
-        }
-        self.audit_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.audit_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record) + "\n")
+        })
+
+    def _record_diversion(self, kind, summary, detail) -> None:
+        """A diversion COMPLETED through the channel (a goal
+        executed, a quest executed). The Runner watches this
+        list around boundary services: growth means the live
+        state is now a post-diversion timeline that a phase
+        retry must resume from, not rewind (docs S47).
+        Refusals and failures never reach this method - their
+        partial state is not a sanctioned timeline."""
+        self.diversions.append({"kind": kind, "summary": summary,
+                                "detail": detail})
+
+    def audit_diversion_rebase(self, phase, checkpoint, superseded,
+                               diversions, adopted, reason="") -> None:
+        """The audit half of the Runner's diversion re-base
+        (docs S47): one record per boundary at which a
+        completed diversion met the retry base - adopted or
+        refused (insane state, failed save), with the cause."""
+        self._append_audit({
+            "kind": "diversion-rebase",
+            "t": time.time(),
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "source": "runner",
+            "phase": phase,
+            "checkpoint": str(checkpoint) if checkpoint else None,
+            "superseded": str(superseded) if superseded else None,
+            "diversions": diversions,
+            "adopted": adopted,
+            "detail": reason,
+        })
 
     def execute_goal(self, goal, max_attempts=None,
                      no_progress_limit=None):
+        """Host endpoint for {"goal": ...} directives: run one
+        validated goal via _execute_goal's bounded re-proposal
+        loop, and record the completion as a diversion so the
+        Runner can re-base the phase retry checkpoint on the
+        post-diversion state (docs S47)."""
+        success, detail = self._execute_goal(goal, max_attempts,
+                                             no_progress_limit)
+        if success:
+            self._record_diversion("goal", goal.key(), detail)
+        return success, detail
+
+    def _execute_goal(self, goal, max_attempts=None,
+                      no_progress_limit=None):
         """Run ONE already-validated external goal to completion,
         re-proposing it the way the storyline loop does (docs S45).
 
@@ -381,6 +444,11 @@ class Ctx:
             checkpoint_dir=self.out_dir / "quest-checkpoints")
         outcome = {"ok": "executed", "refused": "rejected",
                    "failed": "failed"}[result.outcome]
+        if outcome == "executed":
+            # A completed quest is a diversion: the Runner
+            # re-bases the phase retry checkpoint on the state
+            # it leaves behind (docs S47).
+            self._record_diversion("quest", name, result.detail)
         return outcome, result.detail
 
     def enable_directives(self, path) -> None:
@@ -1325,7 +1393,16 @@ def build_phases() -> list:
 class Runner:
     """Sequences phases with per-phase checkpoints and bounded
     retries. Duck-typed ctx (note/state/save_state/load_state/reboot)
-    so the logic is unit-testable without an emulator."""
+    so the logic is unit-testable without an emulator.
+
+    Diversion durability (docs S47): when a directive diversion
+    (goal or quest) COMPLETES at a phase boundary, the live
+    state is a new timeline the next phase starts from - so the
+    runner writes a fresh checkpoint (<stem>-diverted.state,
+    derived from the checkpoint it supersedes) and makes it the
+    phase's retry base. Without this, a failed first attempt
+    retried from the pre-diversion checkpoint and silently
+    erased the diversion (probe185's rewind, docs S46.4)."""
 
     def __init__(self, ctx, phases, out_dir, max_retries: int = 2,
                  start_index: int = 0, provider=None):
@@ -1357,6 +1434,115 @@ class Runner:
             return True
         return svc() != "stop"
 
+    # -- diversion durability (docs S47) ------------------------------
+    def _diversion_len(self) -> int:
+        """Completed diversions the ctx has recorded so far.
+        Duck-typed: a ctx without the channel's bookkeeping
+        (unit-test fakes) simply reports zero."""
+        return len(getattr(self.ctx, "diversions", None) or [])
+
+    def _maybe_rebase(self, index: int, before: int) -> None:
+        """Re-base phase `index`'s retry checkpoint if the
+        boundary service that just ran completed any diversion.
+        Only diversions serviced in THIS boundary's window
+        count: completions from mid-phase services (opening /
+        Vermilion loop rounds) are already inside the running
+        phase's own timeline, and its success checkpoint will
+        carry them."""
+        diversions = (getattr(self.ctx, "diversions", None)
+                      or [])[before:]
+        if diversions:
+            self._rebase_after_diversion(index, diversions)
+
+    def diverted_checkpoint_path(self, index: int) -> Path:
+        """Where a boundary's post-diversion checkpoint lives:
+        the checkpoints dir, named after the checkpoint it
+        supersedes (13-dojo.state -> 13-dojo-diverted.state),
+        so discovery can rank it as that phase's later truth.
+        With no prior checkpoint (a diversion before phase 1
+        completes - a fresh boot's boundary), a 00- name keeps
+        it ahead of every real phase checkpoint."""
+        if self.last_good is not None:
+            stem = self.last_good.stem
+            if stem.endswith("-diverted"):
+                stem = stem[:-len("-diverted")]
+            return self.ckpt_dir / f"{stem}-diverted.state"
+        return self.ckpt_dir / \
+            f"00-{self.phases[index].name}-diverted.state"
+
+    def _audit_rebase(self, index, diversions, checkpoint,
+                      superseded, adopted, reason) -> None:
+        fn = getattr(self.ctx, "audit_diversion_rebase", None)
+        if fn is None:
+            return
+        fn(phase=self.phases[index].name, checkpoint=checkpoint,
+           superseded=superseded, diversions=diversions,
+           adopted=adopted, reason=reason)
+
+    def _rebase_after_diversion(self, index: int,
+                                diversions: list) -> None:
+        """Adopt the post-diversion live state as phase
+        `index`'s retry base. The adoption is gated: the live
+        state must be sane (not mid-battle, not mid-dialog)
+        and the save must succeed BEFORE last_good moves - a
+        refused or failed adoption leaves the retry base
+        exactly as it was, and says so in the log and audit.
+        The channel needs no counterpart state: consumption
+        offsets are persisted by the directive source at poll
+        time, before this runs, so neither an in-process retry
+        nor a later resume from the new checkpoint can
+        re-service the diversion."""
+        ph = self.phases[index]
+        what = "; ".join(f"{d.get('kind')} {d.get('summary')}"
+                         for d in diversions)
+        try:
+            st = self.ctx.state()
+            in_battle = bool(getattr(st, "in_battle", False))
+            in_dialog = bool(getattr(st, "in_dialog", False)
+                             or False)
+        except Exception as exc:
+            reason = f"live state unreadable ({exc!r})"
+            self.ctx.note(
+                f"DIVERSION RE-BASE skipped before phase "
+                f"{index + 1} {ph.name}: {reason}; retry base "
+                f"unchanged ({self.last_good})")
+            self._audit_rebase(index, diversions, None,
+                               self.last_good, False, reason)
+            return
+        if in_battle or in_dialog:
+            reason = (f"live state not sane (in_battle="
+                      f"{in_battle}, in_dialog={in_dialog})")
+            self.ctx.note(
+                f"DIVERSION RE-BASE skipped before phase "
+                f"{index + 1} {ph.name}: {reason}; retry base "
+                f"unchanged ({self.last_good})")
+            self._audit_rebase(index, diversions, None,
+                               self.last_good, False, reason)
+            return
+        path = self.diverted_checkpoint_path(index)
+        superseded = self.last_good
+        try:
+            self.ctx.save_state(path)
+        except Exception as exc:
+            reason = f"checkpoint save failed ({exc!r})"
+            self.ctx.note(
+                f"DIVERSION RE-BASE skipped before phase "
+                f"{index + 1} {ph.name}: {reason}; retry base "
+                f"unchanged ({superseded})")
+            self._audit_rebase(index, diversions, None,
+                               superseded, False, reason)
+            return
+        self.last_good = path
+        self.ctx.note(
+            f"DIVERSION RE-BASE before phase {index + 1} "
+            f"{ph.name}: {len(diversions)} completed "
+            f"diversion(s) [{what}] serviced at this boundary; "
+            f"retry base is now {path} (supersedes "
+            f"{superseded}); a retry of this phase resumes "
+            f"from the post-diversion state")
+        self._audit_rebase(index, diversions, path, superseded,
+                           True, "")
+
     def _halt_stopped(self, index: int) -> None:
         """Clean halt on a stop directive: save the live state so
         the run can resume exactly here, and say how."""
@@ -1381,9 +1567,11 @@ class Runner:
                               f"halting before phase {i + 1}")
                 return False
             try:
+                diversions_before = self._diversion_len()
                 if not self._service_directives():
                     self._halt_stopped(i)
                     return False
+                self._maybe_rebase(i, diversions_before)
                 done = self._run_one(i)
             except DirectiveStop:
                 self._halt_stopped(i)
@@ -1445,7 +1633,14 @@ class Runner:
 
 
 def discover_checkpoints(out_dir) -> list:
-    """[(phase_index0, path)] for run/checkpoints/NN-name.state."""
+    """[(phase_index0, path)] for run/checkpoints/NN-name.state.
+
+    A boundary's post-diversion checkpoint (NN-name-diverted
+    .state, docs S47) maps to the same phase index as the
+    checkpoint it superseded but sorts AFTER it: it is that
+    boundary's later truth, so --resume (which takes the last
+    entry) lands on the post-diversion state, matching the
+    in-process retry base."""
     ck = Path(out_dir) / "checkpoints"
     found = []
     if ck.is_dir():
@@ -1454,7 +1649,8 @@ def discover_checkpoints(out_dir) -> list:
                 found.append((int(p.name[:2]) - 1, p))
             except ValueError:
                 continue
-    return sorted(found)
+    return sorted(found, key=lambda t: (
+        t[0], t[1].stem.endswith("-diverted"), t[1].name))
 
 
 # ----------------------------------------------------- web provider
